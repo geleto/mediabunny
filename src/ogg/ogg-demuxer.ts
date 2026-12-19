@@ -6,6 +6,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+import { InvalidRecordingError } from '../misc';
 import { OPUS_SAMPLE_RATE } from '../codec';
 import { parseModesFromVorbisSetupPacket, parseOpusIdentificationHeader, readVorbisComments } from '../codec-data';
 import { Demuxer } from '../demuxer';
@@ -27,7 +28,7 @@ import {
 } from '../misc';
 import { EncodedPacket, PLACEHOLDER_DATA } from '../packet';
 import { readBytes, Reader } from '../reader';
-import { buildOggMimeType, extractSampleMetadata, OggCodecInfo } from './ogg-misc';
+import { computeOggPageCrc, buildOggMimeType, extractSampleMetadata, OggCodecInfo } from './ogg-misc';
 import {
 	findNextPageHeader,
 	MAX_PAGE_HEADER_SIZE,
@@ -57,6 +58,10 @@ type Packet = {
 	endPage: Page;
 	endSegmentIndex: number;
 };
+
+// VLC can append an empty packet on the end page. Its granule still bounds the last audio packet.
+const isFinalEmptyPacket = (page: Page, index: number) => !!(page.headerType & 0x04)
+	&& index === page.lacingValues.length - 1 && page.lacingValues[index] === 0;
 
 export class OggDemuxer extends Demuxer {
 	reader: Reader;
@@ -94,7 +99,7 @@ export class OggDemuxer extends Demuxer {
 				}
 
 				if (this.bitstreams.length === MAX_LOGICAL_BITSTREAMS) {
-					throw new Error(`Too many (> ${MAX_LOGICAL_BITSTREAMS}) logical bitstreams.`);
+					throw new InvalidRecordingError(`Too many (> ${MAX_LOGICAL_BITSTREAMS}) logical bitstreams.`);
 				}
 
 				this.bitstreams.push({
@@ -183,7 +188,9 @@ export class OggDemuxer extends Demuxer {
 		const numberOfChannels = view.getUint8(11);
 		const sampleRate = view.getUint32(12, true);
 		if (numberOfChannels === 0 || sampleRate === 0) {
-			throw new Error('Invalid Vorbis identification header: channel count and sample rate must not be 0.');
+			throw new InvalidRecordingError(
+				'Invalid Vorbis identification header: channel count and sample rate must not be 0.',
+			);
 		}
 
 		const lacingValues: number[] = [];
@@ -272,6 +279,42 @@ export class OggDemuxer extends Demuxer {
 		readVorbisComments(secondPacket.data.subarray(8), this.metadataTags); // Skip 'OpusTags'
 	}
 
+	// A page is at most 65,307 bytes. Verify it before exposing any of its packets.
+	private verifiedPages = new WeakSet<Page>();
+
+	private async verifyPage(page: Page) {
+		if (this.verifiedPages.has(page)) return;
+		const slice = await this.reader.requestSlice(page.headerStartPos, page.totalSize);
+		if (!slice) throw new InvalidRecordingError('Cannot verify a complete Ogg recording.');
+		const bytes = readBytes(slice, page.totalSize);
+		if (computeOggPageCrc(bytes) !== page.checksum) {
+			throw new InvalidRecordingError('Invalid Ogg page checksum.');
+		}
+		if ((page.headerType & 4) && (!Number.isSafeInteger(page.granulePosition) || page.granulePosition < 0
+			|| page.lacingValues[page.lacingValues.length - 1] === 255)) {
+			throw new InvalidRecordingError('Invalid final Ogg granule.');
+		}
+		this.verifiedPages.add(page);
+	}
+
+	private incompletePage() {
+		if (this.input._formatOptions.ogg?.requireCompleteData) {
+			throw new InvalidRecordingError('Cannot verify a complete Ogg recording.');
+		}
+		return null;
+	}
+
+	private verifyPageSequence(previous: Page, next: Page) {
+		if (this.input._formatOptions.ogg?.requireCompleteData
+			&& next.sequenceNumber !== ((previous.sequenceNumber + 1) >>> 0)) {
+			throw new InvalidRecordingError('Ogg page sequence is discontinuous.');
+		}
+		if (this.input._formatOptions.ogg?.requireCompleteData && (next.headerType & 4)
+			&& next.granulePosition < previous.granulePosition) {
+			throw new InvalidRecordingError('Invalid final Ogg granule.');
+		}
+	}
+
 	async readPacket(startPage: Page, startSegmentIndex: number): Promise<Packet | null> {
 		assert(startSegmentIndex < startPage.lacingValues.length);
 
@@ -288,11 +331,12 @@ export class OggDemuxer extends Demuxer {
 
 		outer:
 		while (true) {
+			if (this.input._formatOptions.ogg?.requireCompleteData) await this.verifyPage(currentPage);
 			// Load the entire page data
 			let pageSlice = this.reader.requestSlice(currentPage.dataStartPos, currentPage.dataSize);
 			if (isThenable(pageSlice)) pageSlice = await pageSlice;
 			if (!pageSlice) {
-				return null; // The page is cut off
+				return this.incompletePage();
 			}
 
 			const pageData = readBytes(pageSlice, currentPage.dataSize);
@@ -320,19 +364,20 @@ export class OggDemuxer extends Demuxer {
 				let headerSlice = this.reader.requestSliceRange(currentPos, MIN_PAGE_HEADER_SIZE, MAX_PAGE_HEADER_SIZE);
 				if (isThenable(headerSlice)) headerSlice = await headerSlice;
 				if (!headerSlice) {
-					return null;
+					return this.incompletePage();
 				}
 
 				const nextPage = readPageHeader(headerSlice);
 				if (!nextPage) {
-					return null;
+					return this.incompletePage();
 				}
 
-				currentPage = nextPage;
-				if (currentPage.serialNumber === startPage.serialNumber) {
+				if (nextPage.serialNumber === startPage.serialNumber) {
+					this.verifyPageSequence(currentPage, nextPage);
+					currentPage = nextPage;
 					break;
 				}
-				currentPos = currentPage.headerStartPos + currentPage.totalSize;
+				currentPos = nextPage.headerStartPos + nextPage.totalSize;
 			}
 
 			startDataOffset = 0;
@@ -342,7 +387,9 @@ export class OggDemuxer extends Demuxer {
 
 		const totalPacketSize = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
 		if (totalPacketSize === 0) {
-			throw new Error('Invalid Ogg stream: empty packets are only allowed at the very end of a stream.');
+			throw new InvalidRecordingError(
+				'Invalid Ogg stream: empty packets are only allowed at the very end of a stream.',
+			);
 		}
 
 		const packetData = new Uint8Array(totalPacketSize);
@@ -361,6 +408,31 @@ export class OggDemuxer extends Demuxer {
 		};
 	}
 
+	async verifyEndOfLink(page: Page) {
+		if (!this.input._formatOptions.ogg?.requireSingleLink) return;
+		let offset = page.headerStartPos + page.totalSize;
+		while (true) {
+			let slice = this.reader.requestSliceRange(offset, MIN_PAGE_HEADER_SIZE, MAX_PAGE_HEADER_SIZE);
+			if (isThenable(slice)) slice = await slice;
+			if (!slice) {
+				if (this.input._formatOptions.ogg.requireCompleteData && offset !== this.reader.fileSize) {
+					throw new InvalidRecordingError('Invalid Ogg page following end of stream.');
+				}
+				return;
+			}
+			const next = readPageHeader(slice);
+			if (!next) throw new InvalidRecordingError('Invalid Ogg page following end of stream.');
+			if (next.headerType & 0x02) throw new InvalidRecordingError('Chained Ogg input is unsupported.');
+			if (this.input._formatOptions.ogg.requireCompleteData) {
+				if (next.serialNumber === page.serialNumber) {
+					throw new InvalidRecordingError('Invalid Ogg page following end of stream.');
+				}
+				await this.verifyPage(next);
+			}
+			offset += next.totalSize;
+		}
+	}
+
 	async findNextPacketStart(lastPacket: Packet) {
 		let startPage = lastPacket.endPage;
 		let startSegmentIndex = lastPacket.endSegmentIndex + 1;
@@ -368,6 +440,7 @@ export class OggDemuxer extends Demuxer {
 		if (startSegmentIndex === startPage.lacingValues.length) {
 			const isEos = !!(startPage.headerType & 0x04);
 			if (isEos) {
+				await this.verifyEndOfLink(startPage);
 				// The page is marked as the last page of the logical bitstream, so we won't find anything beyond it
 				return null;
 			}
@@ -378,15 +451,16 @@ export class OggDemuxer extends Demuxer {
 				let slice = this.reader.requestSliceRange(currentPos, MIN_PAGE_HEADER_SIZE, MAX_PAGE_HEADER_SIZE);
 				if (isThenable(slice)) slice = await slice;
 				if (!slice) {
-					return null;
+					return this.incompletePage();
 				}
 
 				const nextPage = readPageHeader(slice);
 				if (!nextPage) {
-					return null;
+					return this.incompletePage();
 				}
 
 				if (nextPage.serialNumber === startPage.serialNumber) {
+					this.verifyPageSequence(startPage, nextPage);
 					startPage = nextPage;
 					startSegmentIndex = 0;
 					break;
@@ -396,11 +470,15 @@ export class OggDemuxer extends Demuxer {
 			}
 		}
 
-		// VLC ends streams with an empty packet, which carries nothing, so there's no next packet then
-		const isFinalEmptyPacket = !!(startPage.headerType & 0x04)
-			&& startSegmentIndex === startPage.lacingValues.length - 1
-			&& startPage.lacingValues[startSegmentIndex] === 0;
-		if (isFinalEmptyPacket) {
+		if (isFinalEmptyPacket(startPage, startSegmentIndex)) {
+			if (this.input._formatOptions.ogg?.requireCompleteData) {
+				await this.verifyPage(startPage);
+				if (startPage !== lastPacket.endPage
+					&& startPage.granulePosition !== lastPacket.endPage.granulePosition) {
+					throw new InvalidRecordingError('Invalid final Ogg granule.');
+				}
+			}
+			await this.verifyEndOfLink(startPage);
 			return null;
 		}
 
@@ -447,6 +525,7 @@ class OggAudioTrackBacking implements InputAudioTrackBacking {
 	sequentialScanCache: EncodedPacketMetadata[] = [];
 	sequentialScanMutex = new AsyncMutex();
 	firstTimestampInSamplesPromise: Promise<number> | null = null;
+	private granuleOrigin = 0;
 
 	constructor(public bitstream: LogicalBitstream, public demuxer: OggDemuxer) {
 		const codec = bitstream.codecInfo.codec;
@@ -559,7 +638,7 @@ class OggAudioTrackBacking implements InputAudioTrackBacking {
 			return granulePosition;
 		} else if (codec === 'opus') {
 			assert(this.bitstream.codecInfo.opusInfo);
-			return granulePosition - this.bitstream.codecInfo.opusInfo.preSkip;
+			return granulePosition - this.granuleOrigin - this.bitstream.codecInfo.opusInfo.preSkip;
 		} else {
 			assertNever(codec);
 			assert(false);
@@ -584,13 +663,35 @@ class OggAudioTrackBacking implements InputAudioTrackBacking {
 			additional.vorbisLastBlocksize,
 		);
 
+		// RFC 7845 §4.4: the granule on the final page can discard part or all of the
+		// packets finishing on that page. Packet iteration still advances by coded duration.
+		const pageEnd = this.granulePositionToTimestampInSamples(packet.endPage.granulePosition);
+		const end = (packet.endPage.headerType & 0x04) && packet.endPage.granulePosition >= 0 ? pageEnd : null;
+		const start = additional.timestampInSamples;
+		const lastAudioPacket = packet.endSegmentIndex === packet.endPage.lacingValues.length - 1
+			|| isFinalEmptyPacket(packet.endPage, packet.endSegmentIndex + 1);
+		if (this.demuxer.input._formatOptions.ogg?.requireCompleteData && this.bitstream.codecInfo.codec === 'opus') {
+			// Only the EOS page can trim its packets. A separate empty EOS cannot repair an
+			// earlier short page. Reject before returning the first affected packet.
+			const codedEnd = start + durationInSamples;
+			if (!Number.isSafeInteger(pageEnd) || pageEnd < 0
+				|| (lastAudioPacket && pageEnd > codedEnd) || (end === null && pageEnd < codedEnd)) {
+				throw new InvalidRecordingError('Invalid final Ogg granule.');
+			}
+		}
 		const encodedPacket = new EncodedPacket(
 			options.metadataOnly ? PLACEHOLDER_DATA : packet.data,
 			'key',
-			additional.timestampInSamples / this.internalSampleRate,
-			durationInSamples / this.internalSampleRate,
+			Math.min(start, end ?? Infinity) / this.internalSampleRate,
+			Math.min(durationInSamples, Math.max(0, (end ?? Infinity) - start)) / this.internalSampleRate,
 			packet.endPage.headerStartPos + packet.endSegmentIndex,
 			packet.data.byteLength,
+			end === null
+				? undefined
+				: {
+						audioEndTimestamp: end / this.internalSampleRate,
+						audioEndTrimmed: end < start + durationInSamples,
+					},
 		);
 
 		this.encodedPacketToMetadata.set(encodedPacket, {
@@ -650,6 +751,13 @@ class OggAudioTrackBacking implements InputAudioTrackBacking {
 			assert(firstPacketDurationInSamples !== null);
 
 			const startInSamples = firstEndPage.granulePosition - totalDurationInSamples;
+			if (this.demuxer.input._formatOptions.ogg?.requireCompleteData
+				&& this.bitstream.codecInfo.codec === 'opus') {
+				// RFC 7845 §4.5: a stream joined in progress can start at a nonzero granule.
+				// Keep the pre-skip and end trim relative to this recording's sample clock.
+				this.granuleOrigin = Math.max(0, startInSamples);
+				return defaultTimestampInSamples;
+			}
 			if (firstEndPage.granulePosition !== -1 && !(firstEndPage.headerType & 0x04)) {
 				return defaultTimestampInSamples + startInSamples;
 			}
@@ -901,7 +1009,7 @@ class OggAudioTrackBacking implements InputAudioTrackBacking {
 			// This must hold: Since this page has a granule position set, that means there must be a packet that
 			// ends in this page.
 			if (currentSegmentIndex === null) {
-				throw new Error('Invalid page with granule position: no packets end on this page.');
+				throw new InvalidRecordingError('Invalid page with granule position: no packets end on this page.');
 			}
 
 			endSegmentIndex = currentSegmentIndex - 1;

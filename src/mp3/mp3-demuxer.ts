@@ -79,6 +79,7 @@ export class Mp3Demuxer extends Demuxer {
 	lastLoadedPos = 0;
 	nextTimestampInSamples = 0;
 	primingDelay = 0;
+	endPadding = 0;
 
 	constructor(input: Input) {
 		super(input);
@@ -212,6 +213,14 @@ export class Mp3Demuxer extends Demuxer {
 								if (encoder === 'LAME' || encoder === 'Lavf' || encoder === 'Lavc') {
 									this.primingDelay = (lame[21]! << 4 | lame[22]! >> 4) + MP3_DECODER_DELAY;
 									this.nextTimestampInSamples = -this.primingDelay;
+
+									// The LAME tag packs delay and padding into two 12-bit fields.
+									// The decoder delay already moved to the start must come off the end.
+									const padding = ((lame[22]! & 0xf) << 8 | lame[23]!) - MP3_DECODER_DELAY;
+									const total = (this.xingData.frameCount ?? 0) * header.audioSamplesInFrame;
+									if (padding > 0 && total > this.primingDelay + padding) {
+										this.endPadding = padding;
+									}
 								}
 							}
 						}
@@ -509,6 +518,23 @@ class Mp3AudioTrackBacking implements InputAudioTrackBacking {
 			data = readBytes(slice, rawSample.dataSize);
 		}
 
+		let end: number | undefined;
+		const { demuxer } = this;
+		const count = demuxer.xingData?.frameCount;
+		if (demuxer.endPadding && count && sampleIndex < count) {
+			const samples = demuxer.firstFrameHeader!.audioSamplesInFrame;
+			if ((count - sampleIndex - 1) * samples < demuxer.endPadding) {
+				// Padding can cross a frame boundary. Only look ahead in the affected tail and
+				// ignore stale Xing counts (for example when another MP3 was appended).
+				while (!demuxer.lastSampleLoaded && demuxer.loadedSamples.length <= count) {
+					await demuxer.advanceReader();
+				}
+				if (demuxer.loadedSamples.length === count && demuxer.lastSampleLoaded) {
+					end = (demuxer.nextTimestampInSamples - demuxer.endPadding) / this.getSampleRate();
+				}
+			}
+		}
+
 		return new EncodedPacket(
 			data,
 			'key',
@@ -516,11 +542,17 @@ class Mp3AudioTrackBacking implements InputAudioTrackBacking {
 			rawSample.duration,
 			sampleIndex,
 			rawSample.dataSize,
+			end === undefined ? undefined : { audioEndTimestamp: end, audioEndTrimmed: true },
 		);
 	}
 
-	getFirstPacket(options: PacketRetrievalOptions) {
-		return this.getPacketAtIndex(0, options);
+	async getFirstPacket(options: PacketRetrievalOptions) {
+		const release = await this.demuxer.readingMutex.acquire();
+		try {
+			return await this.getPacketAtIndex(0, options);
+		} finally {
+			release();
+		}
 	}
 
 	async getNextPacket(packet: EncodedPacket, options: PacketRetrievalOptions) {
@@ -545,7 +577,7 @@ class Mp3AudioTrackBacking implements InputAudioTrackBacking {
 				await this.demuxer.advanceReader();
 			}
 
-			return this.getPacketAtIndex(nextIndex, options);
+			return await this.getPacketAtIndex(nextIndex, options);
 		} finally {
 			release();
 		}
@@ -572,12 +604,12 @@ class Mp3AudioTrackBacking implements InputAudioTrackBacking {
 
 				if (this.demuxer.lastSampleLoaded) {
 					// All data is loaded, return what we found
-					return this.getPacketAtIndex(index, options);
+					return await this.getPacketAtIndex(index, options);
 				}
 
 				if (index >= 0 && index + 1 < this.demuxer.loadedSamples.length) {
 					// The next packet also exists, we're done
-					return this.getPacketAtIndex(index, options);
+					return await this.getPacketAtIndex(index, options);
 				}
 
 				// Otherwise, keep loading data

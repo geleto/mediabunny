@@ -7,7 +7,7 @@
  */
 
 import { parseOpusTocByte } from '../codec-data';
-import { assert, ilog, toDataView } from '../misc';
+import { assert, ilog } from '../misc';
 
 export const OGGS = 0x5367674f; // 'OggS'
 
@@ -26,18 +26,11 @@ for (let n = 0; n < 256; n++) {
 }
 
 export const computeOggPageCrc = (bytes: Uint8Array) => {
-	const view = toDataView(bytes);
-
-	const originalChecksum = view.getUint32(22, true);
-	view.setUint32(22, 0, true); // Zero out checksum field
-
 	let crc = 0;
 	for (let i = 0; i < bytes.length; i++) {
-		const byte = bytes[i]!;
+		const byte = i >= 22 && i < 26 ? 0 : bytes[i]!; // Treat the checksum field as zero without mutating input.
 		crc = ((crc << 8) ^ OGG_CRC_TABLE[(crc >>> 24) ^ byte]!) >>> 0;
 	}
-
-	view.setUint32(22, originalChecksum, true); // Restore checksum field
 
 	return crc;
 };
