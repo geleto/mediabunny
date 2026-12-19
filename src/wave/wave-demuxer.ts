@@ -6,6 +6,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+import { InvalidRecordingError } from '../misc';
 import { AudioCodec } from '../codec';
 import { Demuxer } from '../demuxer';
 import { Input } from '../input';
@@ -14,6 +15,7 @@ import { PacketRetrievalOptions } from '../media-sink';
 import { DEFAULT_TRACK_DISPOSITION, MetadataTags } from '../metadata';
 import {
 	assert,
+	binarySearchLessOrEqual,
 	createUtcDate,
 	floorToMultiple,
 	isThenable,
@@ -34,14 +36,16 @@ export enum WaveFormat {
 	EXTENSIBLE = 0xFFFE,
 }
 
+type WaveDataChunk = { start: number; offset: number; size: number; open: boolean };
+
 export class WaveDemuxer extends Demuxer {
 	reader: Reader;
 
 	metadataPromise: Promise<void> | null = null;
-	dataStart = -1;
-	dataSize = -1;
-	dataSizeCapped = false;
-	dataSizeIsPlaceholder = false;
+	private dataChunks: WaveDataChunk[] = [];
+	private headers = this.readChunks();
+	private advancing: Promise<void> | null = null;
+	headersDone = false;
 	audioInfo: {
 		format: number;
 		numberOfChannels: number;
@@ -61,114 +65,122 @@ export class WaveDemuxer extends Demuxer {
 
 	async readMetadata() {
 		return this.metadataPromise ??= (async () => {
-			let slice = this.reader.requestSlice(0, 12);
-			if (isThenable(slice)) slice = await slice;
-			assert(slice);
-
-			const riffType = readAscii(slice, 4);
-			const littleEndian = riffType !== 'RIFX';
-
-			const isRf64 = riffType === 'RF64';
-
-			const outerChunkSize = readU32(slice, littleEndian);
-
-			// A RIFF size of 0 means the file was probably never finalized
-			let sizesUnfinalized = !isRf64 && outerChunkSize === 0;
-
-			let totalFileSize = isRf64 || sizesUnfinalized || outerChunkSize === 0xffffffff
-				? this.reader.fileSize
-				: Math.min(outerChunkSize + 8, this.reader.fileSize ?? Infinity);
-			const format = readAscii(slice, 4);
-
-			if (format !== 'WAVE') {
-				throw new Error('Invalid WAVE file - wrong format');
+			do {
+				await this.advanceChunks();
+			} while (!this.headersDone && (this.reader.fileSize !== null || !this.audioInfo));
+			if (!this.audioInfo || !this.dataChunks.length) {
+				throw new InvalidRecordingError('Invalid WAVE file - missing "fmt " or "data" chunk');
 			}
-
-			let chunksRead = 0;
-			let dataChunkSize: number | null = null;
-			let currentPos = slice.filePos;
-
-			while (totalFileSize === null || currentPos < totalFileSize) {
-				let slice = this.reader.requestSlice(currentPos, 8);
-				if (isThenable(slice)) slice = await slice;
-				if (!slice) break;
-
-				const chunkId = readAscii(slice, 4);
-				let chunkSize = readU32(slice, littleEndian);
-				const startPos = slice.filePos;
-
-				if (isRf64 && chunksRead === 0 && chunkId !== 'ds64') {
-					throw new Error('Invalid RF64 file: First chunk must be "ds64".');
-				}
-
-				if (chunkId === 'fmt ') {
-					await this.parseFmtChunk(startPos, chunkSize, littleEndian);
-				} else if (chunkId === 'data') {
-					dataChunkSize ??= chunkSize;
-					if (
-						(sizesUnfinalized && dataChunkSize === 0)
-						|| (!isRf64 && dataChunkSize === 0xffffffff)
-					) {
-						// The data goes until the end of the file
-						dataChunkSize = Number.MAX_SAFE_INTEGER;
-						chunkSize = dataChunkSize;
-					}
-
-					this.dataSizeIsPlaceholder = dataChunkSize === Number.MAX_SAFE_INTEGER;
-					if (isRf64) {
-						// The chunk's own size field is only a placeholder, so make sure to skip over the actual data
-						chunkSize = dataChunkSize;
-					}
-
-					this.dataStart = slice.filePos;
-					this.dataSize = Math.max(Math.min(dataChunkSize, (totalFileSize ?? Infinity) - this.dataStart), 0);
-
-					if (this.reader.fileSize === null) {
-						break; // Stop once we hit the data chunk
-					}
-				} else if (chunkId === 'ds64') {
-					// File and data chunk sizes are defined in here instead
-
-					let ds64Slice = this.reader.requestSlice(startPos, chunkSize);
-					if (isThenable(ds64Slice)) ds64Slice = await ds64Slice;
-					if (!ds64Slice) break;
-
-					if (chunkSize < 16) {
-						throw new Error('Invalid RF64 file: "ds64" chunk is too small.');
-					}
-
-					// Sizes past what a JS number can address exactly can't be real, they're just placeholders. We need
-					// to cap here to make sure the downstream math still works correctly
-					const riffChunkSize = Math.min(readU64(ds64Slice, littleEndian), Number.MAX_SAFE_INTEGER);
-					dataChunkSize = Math.min(readU64(ds64Slice, littleEndian), Number.MAX_SAFE_INTEGER);
-
-					sizesUnfinalized = riffChunkSize === 0;
-					totalFileSize = sizesUnfinalized
-						? this.reader.fileSize
-						: Math.min(riffChunkSize + 8, this.reader.fileSize ?? Infinity);
-				} else if (chunkId === 'LIST') {
-					await this.parseListChunk(startPos, chunkSize, littleEndian);
-				} else if (chunkId === 'ID3 ' || chunkId === 'id3 ') {
-					await this.parseId3Chunk(startPos, chunkSize);
-				}
-
-				currentPos = startPos + chunkSize + (chunkSize & 1); // Handle padding
-				chunksRead++;
-			}
-
-			if (!this.audioInfo) {
-				throw new Error('Invalid WAVE file - missing "fmt " chunk');
-			}
-			if (this.dataStart === -1) {
-				throw new Error('Invalid WAVE file - missing "data" chunk');
-			}
-
-			const blockSize = this.audioInfo.blockSizeInBytes;
-			this.dataSize = Math.floor(this.dataSize / blockSize) * blockSize;
-			this.maybeCapDataSize();
-
 			this.trackBackings.push(new WaveAudioTrackBacking(this));
 		})();
+	}
+
+	private advanceChunks() {
+		return this.advancing ??= this.headers.next().then(({ done }) => {
+			if (done) this.headersDone = true;
+		}).finally(() => { this.advancing = null; });
+	}
+
+	private async* readChunks() {
+		let slice = this.reader.requestSlice(0, 12);
+		if (isThenable(slice)) slice = await slice;
+		assert(slice);
+
+		const riffType = readAscii(slice, 4);
+		const littleEndian = riffType !== 'RIFX';
+
+		const isRf64 = riffType === 'RF64';
+
+		const outerChunkSize = readU32(slice, littleEndian);
+
+		// Streaming writers use zero or all ones for a RIFF size they cannot backpatch.
+		let sizesUnfinalized = !isRf64 && (outerChunkSize === 0 || outerChunkSize === 0xffffffff);
+
+		let totalFileSize = isRf64 || sizesUnfinalized
+			? this.reader.fileSize
+			: outerChunkSize + 8;
+		const format = readAscii(slice, 4);
+
+		if (format !== 'WAVE') {
+			throw new InvalidRecordingError('Invalid WAVE file - wrong format');
+		}
+
+		let chunksRead = 0;
+		let rf64DataSize: number | null = null;
+		let currentPos = slice.filePos;
+		const skipTags = this.input._formatOptions.wave?.skipMetadataTags;
+
+		while (totalFileSize === null || currentPos < totalFileSize) {
+			let slice = this.reader.requestSlice(currentPos, 8);
+			if (isThenable(slice)) slice = await slice;
+			if (!slice) {
+				// A short read can establish EOF after the streaming RIFF header was read.
+				if (this.input._formatOptions.wave?.requireCompleteData
+					&& (totalFileSize !== null || currentPos < (this.reader.fileSize ?? 0))) {
+					throw new InvalidRecordingError('Incomplete WAVE chunk header.');
+				}
+				break;
+			}
+
+			const chunkId = readAscii(slice, 4);
+			let chunkSize = readU32(slice, littleEndian);
+			const startPos = slice.filePos;
+
+			if (isRf64 && chunksRead === 0 && chunkId !== 'ds64') {
+				throw new InvalidRecordingError('Invalid RF64 file: First chunk must be "ds64".');
+			}
+
+			if (chunkId === 'fmt ') {
+				if (this.audioInfo && this.input._formatOptions.wave?.requireCompleteData) {
+					throw new InvalidRecordingError('Unsupported WAVE sample layout.');
+				}
+				await this.parseFmtChunk(startPos, chunkSize, littleEndian);
+				// The frame width was unknown while reading any data chunks preceding fmt.
+				if (this.input._formatOptions.wave?.requireCompleteData) {
+					for (const chunk of this.dataChunks) this.capDataSize(chunk, totalFileSize);
+				}
+			} else if (chunkId === 'data') {
+				chunkSize = rf64DataSize ?? chunkSize;
+				rf64DataSize = null;
+				const open = (sizesUnfinalized && chunkSize === 0)
+					|| (!isRf64 && chunkSize === 0xffffffff) || chunkSize === Number.MAX_SAFE_INTEGER;
+				const chunk = {
+					start: startPos, offset: this.dataSize, size: open ? Number.MAX_SAFE_INTEGER : chunkSize, open,
+				};
+				this.capDataSize(chunk, totalFileSize);
+				this.dataChunks.push(chunk);
+				this.headersDone = open || startPos + chunkSize + (chunkSize & 1) >= (totalFileSize ?? Infinity);
+				yield;
+				if (this.headersDone) return;
+			} else if (chunkId === 'ds64') {
+				// File and data chunk sizes are defined in here instead
+
+				let ds64Slice = this.reader.requestSlice(startPos, chunkSize);
+				if (isThenable(ds64Slice)) ds64Slice = await ds64Slice;
+				if (!ds64Slice) break;
+
+				if (chunkSize < 16) {
+					throw new InvalidRecordingError('Invalid RF64 file: "ds64" chunk is too small.');
+				}
+
+				// Sizes past what a JS number can address exactly can't be real, they're just placeholders. We need
+				// to cap here to make sure the downstream math still works correctly
+				const riffChunkSize = Math.min(readU64(ds64Slice, littleEndian), Number.MAX_SAFE_INTEGER);
+				rf64DataSize = Math.min(readU64(ds64Slice, littleEndian), Number.MAX_SAFE_INTEGER);
+
+				sizesUnfinalized = riffChunkSize === 0;
+				totalFileSize = sizesUnfinalized
+					? this.reader.fileSize
+					: riffChunkSize + 8;
+			} else if (!skipTags && chunkId === 'LIST') {
+				await this.parseListChunk(startPos, chunkSize, littleEndian);
+			} else if (!skipTags && (chunkId === 'ID3 ' || chunkId === 'id3 ')) {
+				await this.parseId3Chunk(startPos, chunkSize);
+			}
+
+			currentPos = startPos + chunkSize + (chunkSize & 1); // Handle padding
+			chunksRead++;
+		}
 	}
 
 	private async parseFmtChunk(startPos: number, size: number, littleEndian: boolean) {
@@ -177,16 +189,18 @@ export class WaveDemuxer extends Demuxer {
 		if (!slice) return; // File too short
 
 		if (size < 14) {
-			throw new Error('Invalid WAVE file - "fmt " chunk is too small');
+			throw new InvalidRecordingError('Invalid WAVE file - "fmt " chunk is too small');
 		}
 
 		let formatTag = readU16(slice, littleEndian);
 		const numChannels = readU16(slice, littleEndian);
 		const sampleRate = readU32(slice, littleEndian);
-		slice.skip(4 + 2); // Bytes per second, block align
+		slice.skip(4); // Bytes per second
+		const blockAlign = readU16(slice, littleEndian);
+		const strict = this.input._formatOptions.wave?.requireCompleteData;
 
 		if (numChannels === 0 || sampleRate === 0) {
-			throw new Error('Invalid WAVE file - channel count and sample rate must be positive');
+			throw new InvalidRecordingError('Invalid WAVE file - channel count and sample rate must be positive');
 		}
 
 		let bitsPerSample: number;
@@ -205,11 +219,17 @@ export class WaveDemuxer extends Demuxer {
 
 			if (extensionSize >= 22 && formatTag === WaveFormat.EXTENSIBLE) {
 				// Parse WAVEFORMATEXTENSIBLE
-				slice.skip(2 + 4);
+				const precision = readU16(slice, littleEndian);
+				slice.skip(4); // Channel mask
 				const subFormat = readBytes(slice, 16);
 
 				// Get actual format from subFormat GUID
 				formatTag = subFormat[0]! | (subFormat[1]! << 8);
+				if (strict && (!precision || precision > bitsPerSample
+					|| (formatTag === WaveFormat.IEEE_FLOAT && precision !== bitsPerSample)
+					|| ![0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113].every((v, i) => subFormat[i + 2] === v))) {
+					throw new InvalidRecordingError('Unsupported WAVE sample layout.');
+				}
 			}
 		}
 
@@ -223,23 +243,26 @@ export class WaveDemuxer extends Demuxer {
 			&& formatTag !== WaveFormat.ALAW
 			&& formatTag !== WaveFormat.MULAW
 		) {
-			throw new Error(
+			throw new InvalidRecordingError(
 				`Unsupported WAVE codec (format tag ${formatTag}). Only integer/float PCM, A-law, and μ-law are`
 				+ ` supported.`,
 			);
 		}
 		if (formatTag === WaveFormat.PCM && ![8, 16, 24, 32].includes(bitsPerSample)) {
-			throw new Error(
+			throw new InvalidRecordingError(
 				`Unsupported WAVE PCM bit depth (${bitsPerSample}). Only 8, 16, 24, and 32 bits are supported.`,
 			);
 		}
 		if (formatTag === WaveFormat.IEEE_FLOAT && ![32, 64].includes(bitsPerSample)) {
-			throw new Error(
+			throw new InvalidRecordingError(
 				`Unsupported WAVE float bit depth (${bitsPerSample}). Only 32 and 64 bits are supported.`,
 			);
 		}
 
 		const sampleSizeInBytes = Math.ceil(bitsPerSample / 8);
+		if (strict && blockAlign !== numChannels * sampleSizeInBytes) {
+			throw new InvalidRecordingError('Unsupported WAVE sample layout.');
+		}
 		this.audioInfo = {
 			format: formatTag,
 			numberOfChannels: numChannels,
@@ -410,23 +433,34 @@ export class WaveDemuxer extends Demuxer {
 		assert(false);
 	}
 
-	maybeCapDataSize() {
-		assert(this.audioInfo);
-
-		if (this.dataSizeCapped) {
-			return;
+	private capDataSize(chunk: WaveDataChunk, fileEnd = this.reader.fileSize) {
+		const end = Math.min(fileEnd ?? Infinity, this.reader.fileSize ?? Infinity);
+		const remaining = Math.min(chunk.size, Math.max(0, end - chunk.start));
+		const size = this.audioInfo ? floorToMultiple(remaining, this.audioInfo.blockSizeInBytes) : remaining;
+		const incomplete = chunk.open ? Number.isFinite(end) && size < remaining : size < chunk.size;
+		if (incomplete && this.input._formatOptions.wave?.requireCompleteData) {
+			throw new InvalidRecordingError('Incomplete WAVE data chunk.');
 		}
+		chunk.size = size;
+	}
 
-		// With unsized sources, we may only get to know the file size after the init logic, so this may only happen
-		// later on
-		const fileSize = this.reader.fileSize;
-		if (fileSize !== null) {
-			this.dataSize = Math.min(
-				this.dataSize,
-				floorToMultiple(fileSize - this.dataStart, this.audioInfo.blockSizeInBytes),
-			);
-			this.dataSizeCapped = true;
-		}
+	get dataSize() {
+		const last = this.dataChunks.at(-1);
+		if (!last) return 0;
+		this.capDataSize(last);
+		return last.offset + last.size;
+	}
+
+	get sizeKnown() {
+		return this.headersDone && (!this.dataChunks.at(-1)?.open || this.reader.fileSize !== null);
+	}
+
+	async chunkAt(offset: number, clamp: boolean) {
+		while (offset >= this.dataSize && !this.headersDone) await this.advanceChunks();
+		const end = this.dataSize;
+		if (offset < 0 || !end || (!clamp && offset >= end)) return;
+		const index = binarySearchLessOrEqual(this.dataChunks, Math.min(offset, end - 1), chunk => chunk.offset);
+		return this.dataChunks[index];
 	}
 
 	async getMimeType() {
@@ -516,13 +550,7 @@ class WaveAudioTrackBacking implements InputAudioTrackBacking {
 	}
 
 	async getDurationFromMetadata() {
-		assert(this.demuxer.dataSize !== -1);
-
-		this.demuxer.maybeCapDataSize();
-		if (this.demuxer.dataSizeIsPlaceholder && !this.demuxer.dataSizeCapped) {
-			return null;
-		}
-
+		if (!this.demuxer.sizeKnown) return null;
 		return this.demuxer.dataSize / this.demuxer.audioInfo!.blockSizeInBytes / this.demuxer.audioInfo!.sampleRate;
 	}
 
@@ -544,94 +572,52 @@ class WaveAudioTrackBacking implements InputAudioTrackBacking {
 		};
 	}
 
-	private async getPacketAtIndex(
-		packetIndex: number,
+	private async packetAtFrame(
+		frame: number,
 		options: PacketRetrievalOptions,
+		clamp = false,
 	): Promise<EncodedPacket | null> {
-		assert(packetIndex >= 0);
+		const { audioInfo, reader } = this.demuxer;
+		assert(audioInfo);
+		const block = audioInfo.blockSizeInBytes;
+		const chunk = await this.demuxer.chunkAt(frame * block, clamp);
+		if (!chunk) return null;
 
-		assert(this.demuxer.audioInfo);
-		const blockSize = this.demuxer.audioInfo.blockSizeInBytes;
-
-		this.demuxer.maybeCapDataSize();
-		const fileSize = this.demuxer.reader.fileSize;
-
-		const startOffset = packetIndex * PACKET_SIZE_IN_FRAMES * blockSize;
-		if (startOffset >= this.demuxer.dataSize) {
-			return null;
-		}
-
-		const sizeInBytes = Math.min(PACKET_SIZE_IN_FRAMES * blockSize, this.demuxer.dataSize - startOffset);
-
-		if (fileSize === null) {
-			// If the file size is unknown, we weren't able to cap the dataSize in the init logic and we instead have to
-			// rely on the headers telling us how large the file is. But, these might be wrong, so let's check if the
-			// requested slice actually exists.
-
-			let slice = this.demuxer.reader.requestSlice(this.demuxer.dataStart + startOffset, sizeInBytes);
+		// Packets end at a data chunk boundary. Metadata and RIFF padding never enter the sample timeline.
+		const within = Math.min(frame * block - chunk.offset, chunk.size - 1);
+		const offset = floorToMultiple(within, PACKET_SIZE_IN_FRAMES * block);
+		const length = Math.min(PACKET_SIZE_IN_FRAMES * block, chunk.size - offset);
+		let data: Uint8Array = PLACEHOLDER_DATA;
+		if (!options.metadataOnly || reader.fileSize === null) {
+			let slice = reader.requestSlice(chunk.start + offset, length);
 			if (isThenable(slice)) slice = await slice;
-
 			if (!slice) {
-				// It doesn't, but the failed read has told us the file size, so let's try again with a capped dataSize
-				assert(this.demuxer.reader.fileSize !== null);
-				return this.getPacketAtIndex(packetIndex, options);
+				// A failed read on an unsized source reveals its physical end.
+				assert(reader.fileSize !== null);
+				return this.packetAtFrame(frame, options, clamp);
 			}
+			if (!options.metadataOnly) data = readBytes(slice, length);
 		}
-
-		let data: Uint8Array;
-		if (options.metadataOnly) {
-			data = PLACEHOLDER_DATA;
-		} else {
-			let slice = this.demuxer.reader.requestSlice(this.demuxer.dataStart + startOffset, sizeInBytes);
-			if (isThenable(slice)) slice = await slice;
-			assert(slice);
-
-			data = readBytes(slice, sizeInBytes);
-		}
-
-		const timestamp = packetIndex * PACKET_SIZE_IN_FRAMES / this.demuxer.audioInfo.sampleRate;
-		const duration = sizeInBytes / blockSize / this.demuxer.audioInfo.sampleRate;
-
-		return new EncodedPacket(
-			data,
-			'key',
-			timestamp,
-			duration,
-			packetIndex,
-			sizeInBytes,
-		);
+		const startFrame = (chunk.offset + offset) / block;
+		return new EncodedPacket(data, 'key', startFrame / audioInfo.sampleRate,
+			length / block / audioInfo.sampleRate, startFrame, length);
 	}
 
 	getFirstPacket(options: PacketRetrievalOptions) {
-		return this.getPacketAtIndex(0, options);
+		return this.packetAtFrame(0, options);
 	}
 
-	async getPacket(timestamp: number, options: PacketRetrievalOptions): Promise<EncodedPacket | null> {
+	getPacket(timestamp: number, options: PacketRetrievalOptions) {
 		assert(this.demuxer.audioInfo);
-
-		const packetIndex = Math.floor(Math.min(
-			roundIfAlmostInteger(timestamp * this.demuxer.audioInfo.sampleRate) / PACKET_SIZE_IN_FRAMES,
-			(this.demuxer.dataSize - 1) / (PACKET_SIZE_IN_FRAMES * this.demuxer.audioInfo.blockSizeInBytes),
-		));
-		if (packetIndex < 0) {
-			return null;
-		}
-
-		const packet = await this.getPacketAtIndex(packetIndex, options);
-		if (packet) {
-			return packet;
-		}
-
-		// The file is shorter than we thought, meaning the packet we were looking for doesn't exist. But by now, the
-		// dataSize has been capped to the actual data, so let's try again.
-		return this.getPacket(timestamp, options);
+		return this.packetAtFrame(
+			Math.floor(roundIfAlmostInteger(timestamp * this.demuxer.audioInfo.sampleRate)), options, true,
+		);
 	}
 
 	getNextPacket(packet: EncodedPacket, options: PacketRetrievalOptions) {
 		assert(this.demuxer.audioInfo);
-		const packetIndex = Math.round(packet.timestamp * this.demuxer.audioInfo.sampleRate / PACKET_SIZE_IN_FRAMES);
-
-		return this.getPacketAtIndex(packetIndex + 1, options);
+		const next = packet.sequenceNumber + packet.byteLength / this.demuxer.audioInfo.blockSizeInBytes;
+		return this.packetAtFrame(next, options);
 	}
 
 	getKeyPacket(timestamp: number, options: PacketRetrievalOptions) {

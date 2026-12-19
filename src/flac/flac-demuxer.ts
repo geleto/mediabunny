@@ -6,6 +6,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+import { InvalidRecordingError } from '../misc';
 import { FlacBlockType, readVorbisComments } from '../codec-data';
 import { Demuxer } from '../demuxer';
 import { Input } from '../input';
@@ -67,6 +68,14 @@ type NextFlacFrameResult = {
 	isLastFrame: boolean;
 };
 
+// RFC 9639 section 9.3. Check the frame including its CRC-16 footer for a zero remainder.
+const CRC16_TABLE = new Uint16Array(256);
+for (let n = 0; n < CRC16_TABLE.length; n++) {
+	let crc = n << 8;
+	for (let bit = 0; bit < 8; bit++) crc = (crc << 1) ^ (crc & 0x8000 ? 0x8005 : 0);
+	CRC16_TABLE[n] = crc;
+}
+
 export class FlacDemuxer extends Demuxer {
 	reader: Reader;
 
@@ -106,6 +115,7 @@ export class FlacDemuxer extends Demuxer {
 
 	async readMetadata() {
 		return (this.metadataPromise ??= (async () => {
+			const skipTags = this.input._formatOptions.flac?.skipMetadataTags;
 			// Read all ID3v2 tags at the start of the file
 			let currentPos = 0;
 			while (true) {
@@ -121,11 +131,13 @@ export class FlacDemuxer extends Demuxer {
 					break;
 				}
 
-				let contentSlice = this.reader.requestSlice(headerSlice.filePos, id3V2Header.size);
-				if (isThenable(contentSlice)) contentSlice = await contentSlice;
-				assert(contentSlice);
+				if (!skipTags) {
+					let contentSlice = this.reader.requestSlice(headerSlice.filePos, id3V2Header.size);
+					if (isThenable(contentSlice)) contentSlice = await contentSlice;
+					assert(contentSlice);
 
-				parseId3V2Tag(contentSlice, id3V2Header, this.metadataTags);
+					parseId3V2Tag(contentSlice, id3V2Header, this.metadataTags);
+				}
 
 				currentPos = headerSlice.filePos + id3V2Header.size;
 			}
@@ -141,7 +153,7 @@ export class FlacDemuxer extends Demuxer {
 				currentPos += 4;
 
 				if (sizeSlice === null) {
-					throw new Error(
+					throw new InvalidRecordingError(
 						`Metadata block at position ${currentPos} is too small! Corrupted file.`,
 					);
 				}
@@ -158,7 +170,9 @@ export class FlacDemuxer extends Demuxer {
 						// Parse streaminfo block
 						// https://www.rfc-editor.org/rfc/rfc9639.html#section-8.2
 						if (size < 34) {
-							throw new Error(`StreamInfo block at position ${currentPos} is too small! Corrupted file.`);
+							throw new InvalidRecordingError(
+								`StreamInfo block at position ${currentPos} is too small! Corrupted file.`,
+							);
 						}
 
 						let streamInfoBlock = this.reader.requestSlice(
@@ -168,7 +182,7 @@ export class FlacDemuxer extends Demuxer {
 						if (isThenable(streamInfoBlock)) streamInfoBlock = await streamInfoBlock;
 
 						if (streamInfoBlock === null) {
-							throw new Error(
+							throw new InvalidRecordingError(
 								`StreamInfo block at position ${currentPos} is too small! Corrupted file.`,
 							);
 						}
@@ -183,7 +197,9 @@ export class FlacDemuxer extends Demuxer {
 
 						const sampleRate = bitstream.readBits(20);
 						if (sampleRate === 0) {
-							throw new Error('Invalid StreamInfo block: sample rate is 0. Corrupted file.');
+							throw new InvalidRecordingError(
+								'Invalid StreamInfo block: sample rate is 0. Corrupted file.',
+							);
 						}
 
 						const numberOfChannels = bitstream.readBits(3) + 1;
@@ -221,6 +237,7 @@ export class FlacDemuxer extends Demuxer {
 						break;
 					}
 					case FlacBlockType.VORBIS_COMMENT: {
+						if (skipTags) break;
 						// Parse vorbis comment block
 						// https://www.rfc-editor.org/rfc/rfc9639.html#name-vorbis-comment
 						let vorbisCommentBlock = this.reader.requestSlice(
@@ -230,7 +247,7 @@ export class FlacDemuxer extends Demuxer {
 						if (isThenable(vorbisCommentBlock)) vorbisCommentBlock = await vorbisCommentBlock;
 
 						if (!vorbisCommentBlock) {
-							throw new Error(
+							throw new InvalidRecordingError(
 								`Vorbis comment block at position ${currentPos} exceeds the file. Corrupted file.`,
 							);
 						}
@@ -243,6 +260,7 @@ export class FlacDemuxer extends Demuxer {
 						break;
 					}
 					case FlacBlockType.PICTURE: {
+						if (skipTags) break;
 						// Parse picture block
 						// https://www.rfc-editor.org/rfc/rfc9639.html#name-picture
 						let pictureBlock = this.reader.requestSlice(
@@ -252,7 +270,7 @@ export class FlacDemuxer extends Demuxer {
 						if (isThenable(pictureBlock)) pictureBlock = await pictureBlock;
 
 						if (!pictureBlock) {
-							throw new Error(
+							throw new InvalidRecordingError(
 								`Picture block at position ${currentPos} exceeds the file. Corrupted file.`,
 							);
 						}
@@ -304,7 +322,7 @@ export class FlacDemuxer extends Demuxer {
 			this.lastLoadedPos = currentPos;
 
 			if (!this.audioInfo) {
-				throw new Error('Missing STREAMINFO metadata block! Corrupted FLAC file.');
+				throw new InvalidRecordingError('Missing STREAMINFO metadata block! Corrupted FLAC file.');
 			}
 		})());
 	}
@@ -354,9 +372,10 @@ export class FlacDemuxer extends Demuxer {
 		const maximumSliceLength
 			= effectiveMaxFrameSize + maximumHeaderLength;
 
+		const strict = this.input._formatOptions.flac?.requireCompleteData;
 		const slice = await this.reader.requestSliceRange(
 			startPos,
-			minimumHeaderLength,
+			strict ? 1 : minimumHeaderLength, // Distinguish a partial first header from clean EOF.
 			maximumSliceLength,
 		);
 
@@ -364,11 +383,24 @@ export class FlacDemuxer extends Demuxer {
 			return null;
 		}
 
-		const frameHeader = this.readFlacFrameHeader(slice);
-
+		const frameHeader = slice.length >= minimumHeaderLength && this.readFlacFrameHeader(slice);
 		if (!frameHeader) {
+			if (strict) throw new InvalidRecordingError('Incomplete or damaged FLAC frame header.');
 			return null;
 		}
+
+		// A payload can mimic a complete next header. Extend the CRC to each candidate only once.
+		const data = strict && readBytes(slice.slice(startPos), slice.length);
+		let checked = 0, crc = 0;
+		const checkFrame = (length: number) => {
+			if (!data) return true;
+			if (length < effectiveMinFrameSize || length > effectiveMaxFrameSize) return false;
+			while (checked < length) {
+				const index = (crc >>> 8) ^ data[checked++]!;
+				crc = ((crc << 8) ^ CRC16_TABLE[index]!) & 0xffff;
+			}
+			return crc === 0;
+		};
 
 		// We don't know exactly how long the packet is, we only know the `minimumFrameSize` and `maximumFrameSize`
 		// The packet is over if the next 2 bytes are the sync word followed by a valid header
@@ -381,6 +413,9 @@ export class FlacDemuxer extends Demuxer {
 		while (true) {
 			// Reached end of the file, packet is over
 			if (slice.filePos > slice.end - minimumHeaderLength) {
+				if (!checkFrame(slice.length)) {
+					throw new InvalidRecordingError('Incomplete or damaged FLAC frame.');
+				}
 				return {
 					num: frameHeader.num,
 					blockSize: frameHeader.blockSize,
@@ -416,19 +451,15 @@ export class FlacDemuxer extends Demuxer {
 				// https://github.com/Vanilagy/mediabunny/issues/194
 				// Concatenated files that restart their numbering therefore end at the join, which is intended.
 
-				if (this.blockingBit === 0) {
-					// Case A: If the stream is fixed block size, this is the frame number, which increments by 1
-					if (nextFrameHeader.num - frameHeader.num !== 1) {
-						slice.filePos = positionBeforeReading;
-						continue;
-					}
-				} else {
-					// Case B: If the stream is variable block size, this is the sample number, which increments by
-					// amount of samples in a frame.
-					if (nextFrameHeader.num - frameHeader.num !== frameHeader.blockSize) {
-						slice.filePos = positionBeforeReading;
-						continue;
-					}
+				const step = this.blockingBit === 0 ? 1 : frameHeader.blockSize;
+				const consecutive = nextFrameHeader.num === frameHeader.num + step;
+				const complete = checkFrame(lengthIfNextFlacFrameHeaderIsLegit);
+				if (strict && complete && !consecutive) {
+					throw new InvalidRecordingError('FLAC frame numbering is discontinuous.');
+				}
+				if (!complete || !consecutive) {
+					slice.filePos = positionBeforeReading;
+					continue;
 				}
 
 				return {
@@ -546,6 +577,18 @@ export class FlacDemuxer extends Demuxer {
 		assert(this.audioInfo);
 		const startPos = this.lastLoadedPos;
 		const frame = await this.readNextFlacFrame(startPos);
+		const lastSample = this.loadedSamples[this.loadedSamples.length - 1];
+		const blockOffset = lastSample ? lastSample.blockOffset + lastSample.blockSize : 0;
+		const total = this.audioInfo.totalSamples;
+		if (this.input._formatOptions.flac?.requireCompleteData) {
+			if (frame && !lastSample && frame.num !== 0) {
+				throw new InvalidRecordingError('FLAC frame numbering is discontinuous.');
+			}
+			const end = blockOffset + (frame?.blockSize ?? 0);
+			if (total && (end > total || ((!frame || frame.isLastFrame) && end !== total))) {
+				throw new InvalidRecordingError('FLAC frames do not match the declared sample count.');
+			}
+		}
 
 		if (!frame) {
 			// Unexpected case, failed to read next FLAC frame
@@ -553,11 +596,6 @@ export class FlacDemuxer extends Demuxer {
 			this.lastSampleLoaded = true;
 			return;
 		}
-
-		const lastSample = this.loadedSamples[this.loadedSamples.length - 1];
-		const blockOffset = lastSample
-			? lastSample.blockOffset + lastSample.blockSize
-			: 0;
 
 		const sample: Sample = {
 			blockOffset,
