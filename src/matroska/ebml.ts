@@ -7,7 +7,7 @@
  */
 
 import { MediaCodec } from '../codec';
-import { assert, assertNever, isThenable, textDecoder, textEncoder } from '../misc';
+import { assert, assertNever, InvalidRecordingError, isThenable, textDecoder, textEncoder } from '../misc';
 import { FileSlice, readBytes, Reader, readF32Be, readF64Be, readU8 } from '../reader';
 import { Writer } from '../writer';
 
@@ -125,6 +125,7 @@ export enum EBMLId {
 	BlockAdditional = 0xa5,
 	BlockAddID = 0xee,
 	BlockDuration = 0x9b,
+	DiscardPadding = 0x75a2,
 	ReferenceBlock = 0xfb,
 	Cluster = 0x1f43b675,
 	Timestamp = 0xe7,
@@ -609,7 +610,7 @@ export const readVarInt = (slice: FileSlice) => {
 export const readUnsignedInt = (slice: FileSlice, width: number) => {
 	// Zero width is valid and means zero
 	if (width > 8) {
-		throw new Error('Bad unsigned int size ' + width);
+		throw new InvalidRecordingError('Invalid Matroska unsigned int size.');
 	}
 
 	let value = 0;
@@ -626,7 +627,7 @@ export const readUnsignedInt = (slice: FileSlice, width: number) => {
 export const readUnsignedBigInt = (slice: FileSlice, width: number) => {
 	// Zero width is valid and means zero
 	if (width > 8) {
-		throw new Error('Bad unsigned int size ' + width);
+		throw new InvalidRecordingError('Invalid Matroska integer size.');
 	}
 
 	let value = 0n;
@@ -640,14 +641,7 @@ export const readUnsignedBigInt = (slice: FileSlice, width: number) => {
 };
 
 export const readSignedInt = (slice: FileSlice, width: number) => {
-	let value = readUnsignedInt(slice, width);
-
-	// If the highest bit is set, convert from two's complement
-	if (value & (1 << (width * 8 - 1))) {
-		value -= 2 ** (width * 8);
-	}
-
-	return value;
+	return Number(readSignedBigInt(slice, width));
 };
 
 export const readSignedBigInt = (slice: FileSlice, width: number) => {
@@ -738,7 +732,7 @@ export const readFloat = (slice: FileSlice, width: number) => {
 	}
 
 	if (width !== 4 && width !== 8) {
-		throw new Error('Bad float size ' + width);
+		throw new InvalidRecordingError('Invalid Matroska float size.');
 	}
 
 	return width === 4 ? readF32Be(slice) : readF64Be(slice);
@@ -838,6 +832,6 @@ export const CODEC_STRING_MAP: Partial<Record<MediaCodec, string>> = {
 
 export function assertDefinedSize(size: number | undefined): asserts size is number {
 	if (size === undefined) {
-		throw new Error('Undefined element size is used in a place where it is not supported.');
+		throw new InvalidRecordingError('Undefined element size is used in a place where it is not supported.');
 	}
 };

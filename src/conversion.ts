@@ -6,6 +6,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+import { InvalidRecordingError } from './misc';
 import {
 	AUDIO_CODECS,
 	AudioCodec,
@@ -52,7 +53,7 @@ import {
 	Rotation,
 } from './misc';
 import { Output, OutputTrackGroup } from './output';
-import { NullOutputFormat } from './output-format';
+import { MkvOutputFormat, NullOutputFormat } from './output-format';
 import { EncodedPacket } from './packet';
 import {
 	AudioSample,
@@ -2151,7 +2152,15 @@ export class Conversion {
 					? Math.max(startPacket.timestamp - this._startTimestamp, 0)
 					: Math.max(this._startTimestamp - startPacket.timestamp, 0);
 
-				if (boundaryDeviation > this._copyBoundaryTolerance) {
+				// The first block must still be at the track origin. Its timestamp is quantized to ticks,
+				// while Matroska stores the original CodecDelay independently in nanoseconds.
+				const delay = startPacket.sideData.audioCodecDelay;
+				const resolution = delay ? await track.getTimeResolution() : 1;
+				const preservesDelay = sourceCodec === 'opus' && this.output.format instanceof MkvOutputFormat
+					&& this._startTimestamp === 0 && this._timestampOffset === 0
+					&& delay !== undefined && startPacket.timestamp === -Math.round(delay * resolution) / resolution;
+				if (boundaryDeviation > this._copyBoundaryTolerance
+					|| (this._copyMode === 'forced' && delay && !preservesDelay)) {
 					needsTranscode = true;
 				} else if (!this.output.format.supportsTimestampedMediaData) {
 					// Wants zero
@@ -2180,7 +2189,7 @@ export class Conversion {
 						}
 					}
 				} else if (
-					this.output.format.negativeTimestampSupport !== 'full'
+					!preservesDelay && this.output.format.negativeTimestampSupport !== 'full'
 					&& startPacket.timestamp < this._startTimestamp
 				) {
 					const correction = Math.min(
@@ -2223,6 +2232,7 @@ export class Conversion {
 				const sink = new EncodedPacketSink(track);
 				const decoderConfig = await track.getDecoderConfig();
 				const meta: EncodedAudioChunkMetadata = { decoderConfig: decoderConfig ?? undefined };
+				const strict = this._copyMode === 'forced';
 				const packetOrderValidator = new PacketOrderValidator();
 				let droppingGop = false;
 				let warnedAboutDroppedPackets = false;
@@ -2244,6 +2254,9 @@ export class Conversion {
 					}
 
 					if (packet.timestamp < copyStartPacket.timestamp) {
+						if (strict) {
+							throw new InvalidRecordingError('Cannot copy an audio packet before the selected start.');
+						}
 						continue;
 					}
 
@@ -2257,7 +2270,18 @@ export class Conversion {
 					}
 
 					// If packets violate the ordering rule (and would throw in the muxer), drop 'em
+					if (strict && (packet.sideData.audioEndTrimmed
+						|| (packet.sideData.audioDiscardPaddingNs
+							&& !(this.output.format instanceof MkvOutputFormat)))) {
+						throw new InvalidRecordingError('Cannot copy a trimmed audio packet.');
+					}
+
 					if (!packetOrderValidator.digest(packetTimestamp, packet.type)) {
+						if (strict) {
+							throw new InvalidRecordingError(
+								'Cannot preserve the selected audio packet or playback trim.',
+							);
+						}
 						droppingGop = packet.type === 'key';
 
 						if (!warnedAboutDroppedPackets) {

@@ -6,6 +6,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+import { InvalidRecordingError } from '../misc';
+import { ReadableStreamSource, UrlSource } from '../source';
 import { TrackType } from '../output';
 import {
 	determineAudioPacketType,
@@ -16,6 +18,7 @@ import {
 	extractHevcDecoderConfigurationRecord,
 	extractProresCodecInfoFromPacket,
 	extractVp9CodecInfoFromPacket,
+	parseOpusTocByte,
 } from '../codec-data';
 import {
 	AacCodecInfo,
@@ -71,6 +74,7 @@ import {
 	assertDefinedSize,
 	CODEC_STRING_MAP,
 	EBMLId,
+	readSignedInt,
 	LEVEL_0_AND_1_EBML_IDS,
 	LEVEL_0_EBML_IDS,
 	LEVEL_1_EBML_IDS,
@@ -130,6 +134,8 @@ type SeekEntry = {
 
 type Cluster = {
 	segment: Segment;
+	// End of the enclosing cluster when a sequential read returned only a prefix. Infinity denotes an open cluster.
+	continuationEnd?: number;
 	elementStartPos: number;
 	elementEndPos: number;
 	dataStartPos: number;
@@ -163,6 +169,7 @@ enum BlockLacing {
 }
 
 type ClusterBlock = {
+	discardPadding?: number;
 	timestamp: number;
 	duration: number;
 	isKeyFrame: boolean; // Whether any of its frames is a key frame
@@ -296,6 +303,7 @@ export class MatroskaDemuxer extends Demuxer {
 	currentTrack: InternalTrack | null = null;
 	currentCluster: Cluster | null = null;
 	currentBlock: ClusterBlock | null = null;
+	currentDiscardPadding: number | undefined;
 	currentBlockAdditional: {
 		addId: number;
 		data: Uint8Array | null;
@@ -378,6 +386,12 @@ export class MatroskaDemuxer extends Demuxer {
 		return metadataTags;
 	}
 
+	get forwardOnly() {
+		const source = this.reader.source;
+		return source instanceof ReadableStreamSource
+			|| (source instanceof UrlSource && source._sequentialBacking !== null);
+	}
+
 	readMetadata() {
 		return this.readMetadataPromise ??= (async () => {
 			let currentPos = 0;
@@ -414,8 +428,12 @@ export class MatroskaDemuxer extends Demuxer {
 						break;
 					}
 
-					if (this.reader.fileSize === null) {
-						break; // Stop at the first segment
+					if (this.reader.fileSize === null || this.forwardOnly) {
+						break; // Check the tail when sequential playback reaches it.
+					}
+					if (this.input._formatOptions.matroska?.requireCompleteData) {
+						await this.verifySegmentEnd(dataStartPos + size);
+						break;
 					}
 				} else if (id === EBMLId.Cluster) {
 					if (this.reader.fileSize === null) {
@@ -450,9 +468,28 @@ export class MatroskaDemuxer extends Demuxer {
 			}
 
 			if (this.segments.length === 0) {
-				throw new Error('No Segment element found; the file is invalid or incomplete.');
+				throw new InvalidRecordingError('No Segment element found; the file is invalid or incomplete.');
 			}
 		})();
+	}
+
+	// Only complete global elements may follow a closed recording segment.
+	async verifySegmentEnd(pos: number) {
+		while (pos !== this.reader.fileSize) {
+			const tail = await this.reader.requestSliceRange(pos, MIN_HEADER_SIZE, MAX_HEADER_SIZE);
+			if (!tail && pos === this.reader.fileSize) return;
+			const next = tail && readElementHeader(tail);
+			if (!tail || !next) throw new InvalidRecordingError('Incomplete Matroska recording block.');
+			if (LEVEL_0_EBML_IDS.includes(next.id)) {
+				throw new InvalidRecordingError('Chained Matroska input is unsupported.');
+			}
+			if (next.id !== EBMLId.Void && next.id !== 0xbf) {
+				throw new InvalidRecordingError('Unexpected Matroska segment element.');
+			}
+			assertDefinedSize(next.size);
+			pos = tail.filePos + next.size;
+			if (!Number.isSafeInteger(pos)) throw new InvalidRecordingError('Invalid Matroska element size.');
+		}
 	}
 
 	async readSegment(segmentDataStart: number, dataSize: number | undefined) {
@@ -536,7 +573,8 @@ export class MatroskaDemuxer extends Demuxer {
 				if (slice) {
 					this.readContiguousElements(slice);
 				}
-			} else if (id === EBMLId.Tags || id === EBMLId.Attachments) {
+			} else if (!this.input._formatOptions.matroska?.skipMetadataTags
+				&& (id === EBMLId.Tags || id === EBMLId.Attachments)) {
 				// Metadata found at the beginning of the segment, great, let's parse it
 				if (id === EBMLId.Tags) {
 					this.currentSegment.tagsSeen = true;
@@ -564,7 +602,7 @@ export class MatroskaDemuxer extends Demuxer {
 			}
 		}
 
-		if (this.reader.fileSize !== null) {
+		if (this.reader.fileSize !== null && !this.forwardOnly) {
 			// Seek heads can sometimes point to other seek heads, so follow them until there are no unvisited
 			// ones left. Following a seek head appends its entries to the list we're iterating over.
 			for (let i = 0; i < this.currentSegment.seekEntries.length; i++) {
@@ -603,7 +641,7 @@ export class MatroskaDemuxer extends Demuxer {
 		// Sort the seek entries by file position so reading them exhibits a sequential pattern
 		this.currentSegment.seekEntries.sort((a, b) => a.segmentPosition - b.segmentPosition);
 
-		if (this.reader.fileSize !== null) {
+		if (this.reader.fileSize !== null && !this.forwardOnly) {
 			// Use the seek head to read missing metadata elements
 			for (const seekEntry of this.currentSegment.seekEntries) {
 				const target = METADATA_ELEMENTS.find(x => x.id === seekEntry.id);
@@ -699,7 +737,52 @@ export class MatroskaDemuxer extends Demuxer {
 		this.currentSegment = null;
 	}
 
-	async readCluster(startPos: number, segment: Segment) {
+	// A single-track Opus recorder can advance by block even in an open cluster.
+	// Track the clock separately so padding never becomes part of the block read.
+	private async firstOpenOpusBlock(start: number, limit: number, timestamp: number) {
+		let pos = start;
+		while (pos < limit) {
+			const slice = await this.reader.requestSliceRange(pos, MIN_HEADER_SIZE, MAX_HEADER_SIZE);
+			if (!slice) {
+				if (this.input._formatOptions.matroska?.requireCompleteData
+					&& (Number.isFinite(limit) || pos !== this.reader.fileSize)) {
+					throw new InvalidRecordingError('Incomplete Matroska recording block.');
+				}
+				break;
+			}
+			const header = readElementHeader(slice);
+			if (!header) throw new InvalidRecordingError('Incomplete Matroska recording block.');
+			if (LEVEL_0_AND_1_EBML_IDS.includes(header.id)) break;
+			if (this.input._formatOptions.matroska?.requireCompleteData) checkClusterChild(header.id);
+			if (header.size === undefined) return null;
+			const end = slice.filePos + header.size;
+			if (!Number.isSafeInteger(end) || end > limit) {
+				throw new InvalidRecordingError('Invalid recorder cluster element size.');
+			}
+			if (header.id === EBMLId.Timestamp) {
+				if (header.size > 8) throw new InvalidRecordingError('Invalid recorder cluster timestamp.');
+				const time = await this.reader.requestSlice(slice.filePos, header.size);
+				if (!time) throw new InvalidRecordingError('Incomplete Matroska recording block.');
+				timestamp = readUnsignedInt(time, header.size);
+			}
+			if (header.id === EBMLId.SimpleBlock || header.id === EBMLId.BlockGroup) {
+				if (timestamp < 0) return null;
+				if (header.id === EBMLId.SimpleBlock) {
+					const block = await this.reader.requestSlice(slice.filePos, Math.min(header.size, 11));
+					if (!block || readVarInt(block) === null || block.remainingLength < 3) {
+						throw new InvalidRecordingError('Incomplete Matroska recording block.');
+					}
+					readI16Be(block);
+					if ((readU8(block) & 6) !== 0) return null;
+				}
+				return { start: pos, end, timestamp, continues: end < limit };
+			}
+			pos = end;
+		}
+		return { start: pos, end: pos, timestamp, continues: false };
+	}
+
+	async readCluster(startPos: number, segment: Segment, continuation?: Cluster) {
 		if (segment.lastReadCluster?.elementStartPos === startPos) {
 			return segment.lastReadCluster;
 		}
@@ -713,10 +796,30 @@ export class MatroskaDemuxer extends Demuxer {
 		assert(elementHeader);
 
 		const id = elementHeader.id;
-		assert(id === EBMLId.Cluster);
+		assert(continuation || id === EBMLId.Cluster);
 
-		let size = elementHeader.size;
-		const dataStartPos = headerSlice.filePos;
+		let dataStartPos = continuation ? startPos : headerSlice.filePos;
+		let timestamp = continuation?.timestamp ?? -1;
+		const enclosingEnd = continuation?.continuationEnd ?? (elementHeader.size === undefined
+			? segment.elementEndPos ?? Infinity
+			: dataStartPos + elementHeader.size);
+		let size = continuation
+			? (enclosingEnd < Infinity ? enclosingEnd - dataStartPos : undefined)
+			: elementHeader.size;
+		let continues = false;
+		const progressive = this.input._formatOptions.matroska?.progressiveOpus
+			?? (this.forwardOnly && (continuation != null || elementHeader.size === undefined));
+		if (progressive
+			&& segment.tracks.length === 1 && segment.tracks[0]!.info?.codec === 'opus'
+			&& !segment.tracks[0]!.decodingInstructions.length) {
+			const part = await this.firstOpenOpusBlock(dataStartPos, enclosingEnd, timestamp);
+			if (part) {
+				dataStartPos = part.start;
+				timestamp = part.timestamp;
+				size = part.end - dataStartPos;
+				continues = part.continues;
+			}
+		}
 
 		if (size === undefined) {
 			// The cluster's size is undefined (can happen in livestreamed files). We'd still like to know the size of
@@ -735,13 +838,18 @@ export class MatroskaDemuxer extends Demuxer {
 		// Load the entire cluster, or whatever's left of it in case the file got cut off
 		let dataSlice = this.reader.requestSliceRange(dataStartPos, 0, size);
 		if (isThenable(dataSlice)) dataSlice = await dataSlice;
+		if (size > 0 && (continues || continuation || this.input._formatOptions.matroska?.requireCompleteData)
+			&& (!dataSlice || dataSlice.length !== size)) {
+			throw new InvalidRecordingError('Incomplete Matroska recording block.');
+		}
 
 		const cluster: Cluster = {
 			segment,
 			elementStartPos,
 			elementEndPos: dataStartPos + size,
 			dataStartPos,
-			timestamp: -1,
+			timestamp,
+			continuationEnd: continues ? enclosingEnd : undefined,
 			trackData: new Map(),
 		};
 		if (dataSlice) {
@@ -751,6 +859,9 @@ export class MatroskaDemuxer extends Demuxer {
 				// Read the children of the cluster, stopping early at level 0 or 1 EBML elements. We do this because
 				// some clusters have incorrect sizes that are too large
 				const endPos = this.readContiguousElements(dataSlice, LEVEL_0_AND_1_EBML_IDS);
+				if (this.input._formatOptions.matroska?.requireCompleteData && endPos <= startPos) {
+					throw new InvalidRecordingError('Incomplete Matroska recording block.');
+				}
 				cluster.elementEndPos = endPos;
 			} finally {
 				this.currentCluster = null;
@@ -802,7 +913,11 @@ export class MatroskaDemuxer extends Demuxer {
 					const nextEntry = trackData.presentationTimestamps[i + 1]!;
 					currentBlock.duration = nextEntry.timestamp - currentBlock.timestamp;
 				} else if (currentBlock.duration === 0) {
-					if (track.defaultDuration != null) {
+					if ((continues || continuation)
+						&& currentBlock.lacing === BlockLacing.None && track.info?.codec === 'opus') {
+						currentBlock.duration = parseOpusTocByte(currentBlock.data).durationInSamples
+							* segment.timestampFactor / OPUS_SAMPLE_RATE;
+					} else if (track.defaultDuration != null) {
 						currentBlock.duration = Math.round(currentBlock.frames.length * track.defaultDuration);
 					}
 				}
@@ -824,8 +939,8 @@ export class MatroskaDemuxer extends Demuxer {
 			const nextEntry = track.clusterPositionCache[insertionIndex + 1];
 
 			// Only remember it if the timestamp order matches the cluster position order
-			if (
-				(!previousEntry || previousEntry.elementStartPos < elementStartPos)
+			if (!continues && !continuation
+				&& (!previousEntry || previousEntry.elementStartPos < elementStartPos)
 				&& (!nextEntry || nextEntry.elementStartPos > elementStartPos)
 			) {
 				track.clusterPositionCache.splice(insertionIndex + 1, 0, {
@@ -837,10 +952,12 @@ export class MatroskaDemuxer extends Demuxer {
 		}
 
 		segment.lastReadCluster = cluster;
-		segment.clusterSummaries.set(startPos, {
-			elementEndPos: cluster.elementEndPos,
-			trackIds: new Set(cluster.trackData.keys()),
-		});
+		if (!continues && !continuation) {
+			segment.clusterSummaries.set(startPos, {
+				elementEndPos: cluster.elementEndPos,
+				trackIds: new Set(cluster.trackData.keys()),
+			});
+		}
 
 		return cluster;
 	}
@@ -882,7 +999,7 @@ export class MatroskaDemuxer extends Demuxer {
 
 		const slice = FileSlice.tempFromBytes(block.data);
 		if (slice.length === 0) {
-			throw new Error('Invalid laced block: no data.');
+			throw new InvalidRecordingError('Invalid laced block: no data.');
 		}
 
 		const frameSizes: number[] = [];
@@ -933,7 +1050,7 @@ export class MatroskaDemuxer extends Demuxer {
 				// EBML lacing: first size absolute, subsequent ones are coded as signed differences from the last
 				const firstResult = readVarInt(slice);
 				if (firstResult === null) {
-					throw new Error('Invalid EBML lacing: bad frame size.');
+					throw new InvalidRecordingError('Invalid EBML lacing: bad frame size.');
 				}
 
 				let currentSize = firstResult;
@@ -945,7 +1062,7 @@ export class MatroskaDemuxer extends Demuxer {
 					const startPos = slice.bufferPos;
 					const diffResult = readVarInt(slice);
 					if (diffResult === null) {
-						throw new Error('Invalid EBML lacing: bad frame size.');
+						throw new InvalidRecordingError('Invalid EBML lacing: bad frame size.');
 					}
 
 					const unsignedDiff = diffResult;
@@ -968,7 +1085,7 @@ export class MatroskaDemuxer extends Demuxer {
 
 		// Every frame must hold actual data; this also catches frame sizes that exceed the block
 		if (frameSizes.length !== frameCount || frameSizes.some(x => x <= 0)) {
-			throw new Error('Invalid block lacing: frame sizes don\'t match the block.');
+			throw new InvalidRecordingError('Invalid block lacing: frame sizes don\'t match the block.');
 		}
 
 		// The frames follow the lacing header back to back
@@ -1049,7 +1166,7 @@ export class MatroskaDemuxer extends Demuxer {
 
 	readContiguousElements(slice: FileSlice, stopIds?: number[]) {
 		if (this.elementNestingDepth === MAX_ELEMENT_NESTING_DEPTH) {
-			throw new Error('Invalid file: elements are nested too deeply.');
+			throw new InvalidRecordingError('Invalid file: elements are nested too deeply.');
 		}
 
 		this.elementNestingDepth++;
@@ -1064,6 +1181,10 @@ export class MatroskaDemuxer extends Demuxer {
 				}
 			}
 
+			if (slice.remainingLength && this.currentCluster
+				&& this.input._formatOptions.matroska?.requireCompleteData) {
+				throw new InvalidRecordingError('Incomplete Matroska recording block.');
+			}
 			return slice.filePos;
 		} finally {
 			this.elementNestingDepth--;
@@ -1073,11 +1194,15 @@ export class MatroskaDemuxer extends Demuxer {
 	traverseElement(slice: FileSlice, stopIds?: number[]): boolean {
 		const header = readElementHeader(slice);
 		if (!header) {
+			if (this.currentCluster && this.input._formatOptions.matroska?.requireCompleteData) {
+				throw new InvalidRecordingError('Incomplete Matroska recording block.');
+			}
 			return false;
 		}
 
-		if (stopIds && stopIds.includes(header.id)) {
-			return false;
+		if (stopIds && stopIds.includes(header.id)) return false;
+		if (stopIds && this.currentCluster && this.input._formatOptions.matroska?.requireCompleteData) {
+			checkClusterChild(header.id);
 		}
 
 		const { id, size } = header;
@@ -1085,6 +1210,9 @@ export class MatroskaDemuxer extends Demuxer {
 		assertDefinedSize(size);
 
 		if (dataStartPos + size > slice.end) {
+			if (this.currentCluster && this.input._formatOptions.matroska?.requireCompleteData) {
+				throw new InvalidRecordingError('Incomplete Matroska recording block.');
+			}
 			return false; // The element doesn't fit into its parent
 		}
 
@@ -1124,7 +1252,7 @@ export class MatroskaDemuxer extends Demuxer {
 				// Empty elements take their default value
 				const timestampScale = size === 0 ? 1e6 : readUnsignedInt(slice, size);
 				if (timestampScale === 0) {
-					throw new Error('Invalid TimestampScale element: must not be 0.');
+					throw new InvalidRecordingError('Invalid TimestampScale element: must not be 0.');
 				}
 
 				this.currentSegment.timestampScale = timestampScale;
@@ -1312,7 +1440,7 @@ export class MatroskaDemuxer extends Demuxer {
 								const profile = this.currentTrack.codecId.split('/')[2] ?? '';
 								const objectType = ['MAIN', 'LC', 'SSR', 'LTP'].indexOf(profile) + 1;
 								if (objectType === 0) {
-									throw new Error(`Unknown Matroska AAC codec ID '${this.currentTrack.codecId}'.`);
+									throw new InvalidRecordingError('Unknown Matroska AAC codec ID.');
 								}
 
 								const usesSbr = this.currentTrack.codecId.endsWith('/SBR');
@@ -1704,7 +1832,9 @@ export class MatroskaDemuxer extends Demuxer {
 
 				const sampleRate = size === 0 ? 8000 : readFloat(slice, size);
 				if (!(sampleRate > 0) || !Number.isFinite(sampleRate)) {
-					throw new Error('Invalid SamplingFrequency element: must be a positive, finite number.');
+					throw new InvalidRecordingError(
+						'Invalid SamplingFrequency element: must be a positive, finite number.',
+					);
 				}
 
 				this.currentTrack.info.sampleRate = sampleRate;
@@ -1715,7 +1845,9 @@ export class MatroskaDemuxer extends Demuxer {
 
 				const outputSampleRate = readFloat(slice, size);
 				if (!(outputSampleRate > 0) || !Number.isFinite(outputSampleRate)) {
-					throw new Error('Invalid OutputSamplingFrequency element: must be a positive, finite number.');
+					throw new InvalidRecordingError(
+						'Invalid OutputSamplingFrequency element: must be a positive, finite number.',
+					);
 				}
 
 				this.currentTrack.info.outputSampleRate = outputSampleRate;
@@ -1726,7 +1858,7 @@ export class MatroskaDemuxer extends Demuxer {
 
 				const numberOfChannels = size === 0 ? 1 : readUnsignedInt(slice, size);
 				if (numberOfChannels === 0) {
-					throw new Error('Invalid Channels element: must not be 0.');
+					throw new InvalidRecordingError('Invalid Channels element: must not be 0.');
 				}
 
 				this.currentTrack.info.numberOfChannels = numberOfChannels;
@@ -1788,7 +1920,12 @@ export class MatroskaDemuxer extends Demuxer {
 				const blockSlice = slice.slice(dataStartPos, size);
 
 				const trackNumber = readVarInt(blockSlice);
-				if (trackNumber === null || blockSlice.remainingLength < 3) break;
+				if (trackNumber === null || blockSlice.remainingLength < 3) {
+					if (this.input._formatOptions.matroska?.requireCompleteData) {
+						throw new InvalidRecordingError('Incomplete Matroska recording block.');
+					}
+					break;
+				}
 
 				const trackData = this.getTrackDataInCluster(this.currentCluster, trackNumber);
 				if (!trackData) break; // Not a track we care about
@@ -1818,9 +1955,20 @@ export class MatroskaDemuxer extends Demuxer {
 			case EBMLId.BlockGroup: {
 				if (!this.currentCluster) break;
 
+				this.currentDiscardPadding = undefined;
 				this.readContiguousElements(slice.slice(dataStartPos, size));
 
+				if (this.currentBlock && this.currentDiscardPadding) {
+					this.currentBlock.discardPadding = this.currentDiscardPadding;
+				}
 				this.currentBlock = null;
+			}; break;
+
+			case EBMLId.DiscardPadding: {
+				if (size > 8 || this.currentDiscardPadding !== undefined) {
+					throw new InvalidRecordingError('Invalid Matroska DiscardPadding.');
+				}
+				this.currentDiscardPadding = readSignedInt(slice, size);
 			}; break;
 
 			case EBMLId.Block: {
@@ -1829,7 +1977,12 @@ export class MatroskaDemuxer extends Demuxer {
 				const blockSlice = slice.slice(dataStartPos, size);
 
 				const trackNumber = readVarInt(blockSlice);
-				if (trackNumber === null || blockSlice.remainingLength < 3) break;
+				if (trackNumber === null || blockSlice.remainingLength < 3) {
+					if (this.input._formatOptions.matroska?.requireCompleteData) {
+						throw new InvalidRecordingError('Incomplete Matroska recording block.');
+					}
+					break;
+				}
 
 				const trackData = this.getTrackDataInCluster(this.currentCluster, trackNumber);
 				if (!trackData) break;
@@ -2255,6 +2408,14 @@ export class MatroskaDemuxer extends Demuxer {
 	}
 }
 
+// Include the global CRC and Void elements and the legacy SilentTracks, Position and PrevSize fields.
+const clusterChildren = new Set<number>([
+	EBMLId.Timestamp, EBMLId.SimpleBlock, EBMLId.BlockGroup, EBMLId.Void, 0xbf, 0x5854, 0xa7, 0xab,
+]);
+function checkClusterChild(id: number) {
+	if (!clusterChildren.has(id)) throw new InvalidRecordingError('Unexpected Matroska cluster element.');
+}
+
 abstract class MatroskaTrackBacking implements InputTrackBacking {
 	packetToClusterLocation = new WeakMap<EncodedPacket, {
 		cluster: Cluster;
@@ -2413,6 +2574,8 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 			throw new Error('Packet was not created from this track.');
 		}
 
+		// A padded packet has already been checked for a following block.
+		if (packet.sideData.audioDiscardSamples) return null;
 		const { cluster, blockIndex, frameIndex } = locationInCluster;
 		const block = cluster.trackData.get(this.internalTrack.id)!.blocks[blockIndex]!;
 		if (frameIndex + 1 < block.frames.length) {
@@ -2636,9 +2799,16 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 
 		block.processed = true;
 
+		const padding = demuxer.input._formatOptions.matroska?.requireCompleteData ? block.discardPadding : undefined;
+		if (padding && (padding < 0 || !Number.isSafeInteger(padding)
+			|| info?.codec !== 'opus' || block.frames.length !== 1
+			|| blockIndex !== trackData.blocks.length - 1
+			|| blockIndex !== last(trackData.presentationTimestamps)!.blockIndex)) {
+			throw new InvalidRecordingError('Expected DiscardPadding on a single final Opus packet.');
+		}
 		if (
 			!trackData.lastBlockDurationResolved
-			&& block.duration === 0
+			&& (block.duration === 0 || padding)
 			&& blockIndex === last(trackData.presentationTimestamps)!.blockIndex
 		) {
 			// The last block has no duration of its own, so it lasts until the track's next packet, which lives in a
@@ -2663,6 +2833,9 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 			);
 
 			if (nextLocation) {
+				if (padding) {
+					throw new InvalidRecordingError('DiscardPadding is only supported on the final Opus packet.');
+				}
 				const nextTimestamp = nextLocation.cluster.trackData.get(this.internalTrack.id)!.startTimestamp;
 				if (nextTimestamp > block.timestamp) {
 					block.duration = nextTimestamp - block.timestamp;
@@ -2706,9 +2879,27 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 		const { codecDelay, segment } = this.internalTrack;
 		const frameTimestamp = getBlockFrameTimestamp(block, frameIndex);
 		const timestamp = (frameTimestamp - codecDelay) / segment.timestampFactor;
-		const duration = (getBlockFrameTimestamp(block, frameIndex + 1) - frameTimestamp) / segment.timestampFactor;
+		let duration = (getBlockFrameTimestamp(block, frameIndex + 1) - frameTimestamp) / segment.timestampFactor;
 
 		const sideData: EncodedPacketSideData = {};
+		if (info?.type === 'audio' && this.internalTrack.codecDelayNs) {
+			sideData.audioCodecDelay = this.internalTrack.codecDelayNs / 1e9;
+		}
+		if (padding) {
+			const coded = parseOpusTocByte(frameData).durationInSamples;
+			const discarded = Math.round(padding * OPUS_SAMPLE_RATE / 1e9);
+			if (discarded <= 0 || discarded >= coded) throw new InvalidRecordingError('Invalid Opus DiscardPadding.');
+			duration = (coded - discarded) / OPUS_SAMPLE_RATE;
+			sideData.audioEndTrimmed = true;
+			sideData.audioDiscardSamples = discarded;
+		} else if (block.discardPadding && info?.codec === 'opus' && block.frames.length === 1
+			&& Number.isSafeInteger(block.discardPadding)) {
+			// The unmodified block can be remuxed verbatim, including the signed nanosecond value.
+			sideData.audioDiscardPaddingNs = block.discardPadding;
+		} else if (block.discardPadding) {
+			sideData.audioEndTrimmed = true;
+			Logging._warn('Matroska DiscardPadding cannot be preserved.');
+		}
 		if (block.mainAdditional && info?.type === 'video' && info.alphaMode) {
 			sideData.alpha = options.metadataOnly ? PLACEHOLDER_DATA : block.mainAdditional;
 			sideData.alphaByteLength = block.mainAdditional.byteLength;
@@ -2812,9 +3003,10 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 			}
 
 			const scanStartPos = currentCluster ? currentCluster.elementStartPos : currentPos;
+			let continuation = currentCluster?.continuationEnd !== undefined ? currentCluster : undefined;
 
 			while (
-				(segment.elementEndPos === null || currentPos <= segment.elementEndPos - MIN_HEADER_SIZE)
+				(segment.elementEndPos === null || currentPos < segment.elementEndPos)
 				&& currentPos < stopPos
 			) {
 				if (currentCluster) {
@@ -2837,11 +3029,21 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 				// Load the header
 				let slice = demuxer.reader.requestSliceRange(currentPos, MIN_HEADER_SIZE, MAX_HEADER_SIZE);
 				if (isThenable(slice)) slice = await slice;
+				const elementHeader = slice && readElementHeader(slice);
+				if (!elementHeader && demuxer.input._formatOptions.matroska?.requireCompleteData
+					&& (slice || currentPos !== demuxer.reader.fileSize
+						|| Number.isFinite(continuation?.continuationEnd))) {
+					throw new InvalidRecordingError('Incomplete Matroska recording block.');
+				}
 				if (!slice) break;
 
 				const elementStartPos = currentPos;
-				const elementHeader = readElementHeader(slice);
+				if (!elementHeader || LEVEL_0_AND_1_EBML_IDS.includes(elementHeader.id)) continuation = undefined;
 
+				if (elementHeader && LEVEL_0_EBML_IDS.includes(elementHeader.id)
+					&& demuxer.input._formatOptions.matroska?.requireCompleteData) {
+					throw new InvalidRecordingError('Chained Matroska input is unsupported.');
+				}
 				if (segment.elementEndPos === null && elementHeader && LEVEL_0_EBML_IDS.includes(elementHeader.id)) {
 					// A new file or segment begins here, so we now know where this segment ends. The new segment is
 					// just ignored, since we're likely in a livestreamed file and thus only care about the first
@@ -2852,8 +3054,12 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 
 				if (
 					!elementHeader
-					|| (!LEVEL_1_EBML_IDS.includes(elementHeader.id) && elementHeader.id !== EBMLId.Void)
+					|| (!continuation && !LEVEL_1_EBML_IDS.includes(elementHeader.id)
+						&& elementHeader.id !== EBMLId.Void && elementHeader.id !== 0xbf)
 				) {
+					if (demuxer.input._formatOptions.matroska?.requireCompleteData) {
+						throw new InvalidRecordingError('Unexpected Matroska segment element.');
+					}
 					// There's an element here that shouldn't be here. Might be garbage. In this case, let's
 					// try and resync to the next valid element.
 					const nextPos = await resync(
@@ -2875,8 +3081,9 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 				let size = elementHeader.size;
 				const dataStartPos = slice.filePos;
 
-				if (id === EBMLId.Cluster) {
-					currentCluster = await demuxer.readCluster(elementStartPos, segment);
+				if (id === EBMLId.Cluster || continuation) {
+					currentCluster = await demuxer.readCluster(elementStartPos, segment, continuation);
+					continuation = currentCluster.continuationEnd !== undefined ? currentCluster : undefined;
 					// readCluster computes the proper size even if it's undefined in the header, so let's use that
 					// instead
 					size = currentCluster.elementEndPos - dataStartPos;
@@ -2915,6 +3122,10 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 				currentPos = dataStartPos + size;
 			}
 
+			if (demuxer.input._formatOptions.matroska?.requireCompleteData && demuxer.forwardOnly
+				&& segment.elementEndPos !== null && currentPos >= segment.elementEndPos) {
+				await demuxer.verifySegmentEnd(segment.elementEndPos);
+			}
 			if (lookupEntryPosition === null || (bestCluster && bestCluster.elementStartPos >= lookupEntryPosition)) {
 				break;
 			}

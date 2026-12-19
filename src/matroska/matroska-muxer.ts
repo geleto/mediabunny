@@ -93,6 +93,7 @@ type InternalMediaChunk = {
 	type: 'key' | 'delta';
 	timestamp: number;
 	duration: number;
+	discardPaddingNs?: number;
 	additions: Uint8Array | null;
 };
 
@@ -134,6 +135,7 @@ type MatroskaTrackData = {
 		 */
 		requiresAdtsStripping: boolean;
 		codecDelay: number | null; // in seconds
+		timestampOffset: number;
 	};
 } | {
 	track: OutputSubtitleTrack;
@@ -992,6 +994,7 @@ export class MatroskaMuxer extends Muxer {
 				decoderConfig,
 				requiresAdtsStripping,
 				codecDelay: null,
+				timestampOffset: 0,
 			},
 			chunkQueue: [],
 			lastWrittenMsTimestamp: null,
@@ -1113,15 +1116,25 @@ export class MatroskaMuxer extends Muxer {
 			const isKeyFrame = packet.type === 'key';
 			this.validateTimestamp(trackData.track, packet.timestamp, isKeyFrame);
 
-			// A negative start (like from encoder priming) is expressed this way.
-			trackData.info.codecDelay ??= Math.max(-packet.timestamp, 0);
+			// Keep the original timing grid for blocks. Inferring the header from a timestamp rounded
+			// to milliseconds would turn a 6.5 ms Opus pre-skip into 7 ms.
+			if (trackData.info.codecDelay === null) {
+				const offset = Math.max(-packet.timestamp, 0);
+				trackData.info.timestampOffset = offset;
+				trackData.info.codecDelay = track.source._codec === 'opus' && packet.timestamp <= 0
+					? packet.sideData.audioCodecDelay ?? offset
+					: offset;
+			}
 
 			const audioChunk = this.createInternalChunk(
 				packetData,
-				packet.timestamp + trackData.info.codecDelay,
+				packet.timestamp + trackData.info.timestampOffset,
 				packet.duration,
 				packet.type,
 			);
+			if (trackData.track.source._codec === 'opus') {
+				audioChunk.discardPaddingNs = packet.sideData.audioDiscardPaddingNs;
+			}
 			trackData.chunkQueue.push(audioChunk);
 			await this.interleaveChunks();
 		} finally {
@@ -1413,7 +1426,7 @@ export class MatroskaMuxer extends Muxer {
 		// A SimpleBlock has no duration; readers infer it from the track's next block. So subtitle cues need an
 		// explicit BlockDuration, and so does the last block of each track in the cluster, which has no next block
 		// to infer it from
-		const needsBlockGroup = !!chunk.additions
+		const needsBlockGroup = !!chunk.additions || !!chunk.discardPaddingNs
 			|| trackData.type === 'subtitle'
 			|| (isLastOfTrack && msDuration > 0);
 
@@ -1444,6 +1457,9 @@ export class MatroskaMuxer extends Muxer {
 							{ id: EBMLId.BlockAdditional, data: chunk.additions },
 						] },
 					] }
+				: null,
+			chunk.discardPaddingNs
+				? { id: EBMLId.DiscardPadding, data: new EBMLSignedInt(chunk.discardPaddingNs) }
 				: null,
 			msDuration > 0 ? { id: EBMLId.BlockDuration, data: msDuration } : null,
 		] };
