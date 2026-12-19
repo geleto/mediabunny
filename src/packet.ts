@@ -24,6 +24,16 @@ export type PacketType = 'key' | 'delta';
  * @public
  */
 export type EncodedPacketSideData = {
+	/** Matroska decoder priming in seconds, independent of a track's position in the recording. */
+	audioCodecDelay?: number;
+	/** The declared end of the playable audio timeline in seconds, when supplied by the container. */
+	audioEndTimestamp?: number;
+	/** The container endpoint cuts this packet. A whole-packet copy would expose padding. */
+	audioEndTrimmed?: boolean;
+	/** Final Opus padding in samples, applied on the sample clock rather than the rounded block timestamp. */
+	audioDiscardSamples?: number;
+	/** Signed Matroska DiscardPadding for an intact, unlaced Opus block, in nanoseconds. */
+	audioDiscardPaddingNs?: number;
 	/**
 	 * An encoded alpha frame, encoded with the same codec as the packet. Typically used for transparent videos, where
 	 * the alpha information is stored separately from the color information.

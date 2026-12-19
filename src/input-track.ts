@@ -9,12 +9,14 @@
 import {
 	AUDIO_CODECS_WITH_DELTA_PACKETS,
 	AudioCodec,
+	getAacLcFrameLayout,
 	getAudioPreRollDuration,
 	MediaCodec,
+	OPUS_SAMPLE_RATE,
 	PCM_AUDIO_CODECS,
 	VideoCodec,
 } from './codec';
-import { determineAudioPacketType, determineVideoPacketType } from './codec-data';
+import { determineAudioPacketType, determineVideoPacketType, getOpusPreSkip, OpusPacketClock } from './codec-data';
 import { customAudioDecoders, customVideoDecoders } from './custom-coder';
 import { Input } from './input';
 import { Logging } from './logging';
@@ -1108,6 +1110,55 @@ export interface InputAudioTrackBacking extends InputTrackBacking {
  * @public
  */
 export class InputAudioTrack extends InputTrack {
+	/** The decoded frames per AAC access unit at the track's sample rate, or null for an unknown layout. */
+	async getAacPacketFrameCount(): Promise<number | null> {
+		if (await this.getCodec() !== 'aac') return null;
+		const config = await this.getDecoderConfig();
+		const layout = config && getAacLcFrameLayout(config);
+		if (!layout) return null;
+		const frames = layout.frameLength * await this.getSampleRate() / layout.sampleRate;
+		return Number.isSafeInteger(frames) && frames > 0 ? frames : null;
+	}
+
+	/**
+	 * Returns true if packet timing and codec padding establish playback within the limit in seconds.
+	 * May read the entire track.
+	 */
+	async fitsPlaybackDuration(limit: number): Promise<boolean> {
+		const sink = new EncodedPacketSink(this);
+		const codec = await this.getCodec();
+		const rate = await this.getSampleRate();
+		const within = (end: number) => Math.round(end * rate) / rate <= limit;
+		if (codec === 'aac') {
+			const frames = await this.getAacPacketFrameCount();
+			if (frames === null) return false;
+			let decodedEnd = 0;
+			for await (const packet of sink.packets(undefined, undefined, { metadataOnly: true })) {
+				// A player can keep every coded sample, even when packet clocks overlap or the last duration is short.
+				decodedEnd = Math.max(decodedEnd, Math.round(packet.timestamp * rate)) + frames;
+				if (decodedEnd / rate > limit || !within(packet.timestamp + packet.duration)) return false;
+			}
+			return true;
+		}
+		if (codec !== 'opus') {
+			if (!PCM_AUDIO_CODECS.some(pcm => pcm === codec)) return false;
+			const last = await sink.getPacket(Infinity, { metadataOnly: true });
+			return last !== null && last.duration > 0 && within(last.timestamp + last.duration);
+		}
+		const clock = new OpusPacketClock(
+			await this.getTimeResolution(),
+			getOpusPreSkip(await this.getDecoderConfig()),
+		);
+		let previous: EncodedPacket | undefined;
+		for await (const packet of sink.packets()) {
+			if (previous) clock.advance(previous.timestamp, previous.data, packet.timestamp);
+			previous = packet;
+		}
+		if (previous?.sideData.audioEndTimestamp !== undefined) return within(previous.sideData.audioEndTimestamp);
+		if (previous) clock.advance(previous.timestamp, previous.data);
+		return within((clock.end ?? 0) - (previous?.sideData.audioDiscardSamples ?? 0) / OPUS_SAMPLE_RATE);
+	}
+
 	/** @internal */
 	declare _backing: InputAudioTrackBacking;
 

@@ -18,6 +18,7 @@ import {
 import {
 	assert,
 	assertNever,
+	InvalidRecordingError,
 	base64ToBytes,
 	bytesToBase64,
 	keyValueIterator,
@@ -2394,7 +2395,7 @@ export const extractProresCodecInfoFromPacket = (packet: Uint8Array): ProresCode
 
 export const parseOpusIdentificationHeader = (bytes: Uint8Array) => {
 	if (bytes.byteLength < 19) {
-		throw new Error('Invalid Opus identification header: too short.');
+		throw new InvalidRecordingError('Invalid Opus identification header: too short.');
 	}
 
 	const view = toDataView(bytes);
@@ -2454,18 +2455,49 @@ export const parseOpusTocByte = (packet: Uint8Array) => {
 	};
 };
 
+export const getOpusPreSkip = (config: AudioDecoderConfig | null) => config?.description
+	? parseOpusIdentificationHeader(toUint8Array(config.description)).preSkip / OPUS_SAMPLE_RATE
+	: 0;
+
+/** Place Opus packets on a coarse container clock using their intrinsic coded duration. */
+export class OpusPacketClock {
+	end: number | null = null;
+	private early = false;
+	constructor(private resolution: number, readonly preSkip: number) {}
+
+	advance(timestamp: number, data: Uint8Array, nextTimestamp?: number) {
+		const duration = parseOpusTocByte(data).durationInSamples / OPUS_SAMPLE_RATE;
+		// Round from whole samples so accumulated durations cannot move a half tick across the boundary.
+		const tick = (time: number) =>
+			Math.round(Math.round(time * OPUS_SAMPLE_RATE) * this.resolution / OPUS_SAMPLE_RATE);
+		// Matroska subtracts the rounded CodecDelay. Restore the exact pre-skip only at that origin.
+		if (this.end === null && timestamp < 0 && tick(timestamp) === -tick(this.preSkip)) {
+			timestamp = -this.preSkip;
+		}
+		const expected = this.end ?? timestamp;
+		const delta = tick(timestamp) - tick(expected);
+		const recovered = delta === 1 && (nextTimestamp === undefined
+			? this.early
+			: nextTimestamp >= timestamp && tick(nextTimestamp) <= tick(expected + duration));
+		const start = expected + (recovered ? 0 : Math.max(0, delta) / this.resolution);
+		this.early = delta < 0;
+		this.end = start + duration;
+		return { start, duration };
+	}
+}
+
 // Based on vorbis_parser.c from FFmpeg.
 export const parseModesFromVorbisSetupPacket = (setupHeader: Uint8Array) => {
 	// Verify that this is a Setup header.
 	if (setupHeader.length < 7) {
-		throw new Error('Setup header is too short.');
+		throw new InvalidRecordingError('Setup header is too short.');
 	}
 	if (setupHeader[0] !== 5) {
-		throw new Error('Wrong packet type in Setup header.');
+		throw new InvalidRecordingError('Wrong packet type in Setup header.');
 	}
 	const signature = String.fromCharCode(...setupHeader.slice(1, 7));
 	if (signature !== 'vorbis') {
-		throw new Error('Invalid packet signature in Setup header.');
+		throw new InvalidRecordingError('Invalid packet signature in Setup header.');
 	}
 
 	// Reverse the entire buffer.
@@ -2488,7 +2520,7 @@ export const parseModesFromVorbisSetupPacket = (setupHeader: Uint8Array) => {
 		}
 	}
 	if (gotFramingBit === 0) {
-		throw new Error('Invalid Setup header: framing bit not found.');
+		throw new InvalidRecordingError('Invalid Setup header: framing bit not found.');
 	}
 
 	// --- Search backwards for a valid mode header.
@@ -2519,10 +2551,10 @@ export const parseModesFromVorbisSetupPacket = (setupHeader: Uint8Array) => {
 		}
 	}
 	if (!gotModeHeader) {
-		throw new Error('Invalid Setup header: mode header not found.');
+		throw new InvalidRecordingError('Invalid Setup header: mode header not found.');
 	}
 	if (lastModeCount > 63) {
-		throw new Error(`Unsupported mode count: ${lastModeCount}.`);
+		throw new InvalidRecordingError('Unsupported Vorbis mode count.');
 	}
 	const finalModeCount = lastModeCount;
 
@@ -2805,7 +2837,7 @@ export const getAudioPacketDuration = (
 			if (decoderConfig.description) {
 				const audioSpecificConfig = parseAacAudioSpecificConfig(toUint8Array(decoderConfig.description));
 				if (audioSpecificConfig.coreSampleRate === null) {
-					throw new Error('Invalid AAC sampling frequency index.');
+					throw new InvalidRecordingError('Invalid AAC sampling frequency index.');
 				}
 
 				return audioSpecificConfig.frameLength / audioSpecificConfig.coreSampleRate;
@@ -2817,12 +2849,12 @@ export const getAudioPacketDuration = (
 				|| packetData[0] !== 0xff
 				|| packetData[1]! >> 4 !== 0xf
 			) {
-				throw new Error('Invalid ADTS frame header.');
+				throw new InvalidRecordingError('Invalid ADTS frame header.');
 			}
 
 			const coreSampleRate = aacFrequencyTable[(packetData[2]! >> 2) & 0b1111];
 			if (coreSampleRate === undefined) {
-				throw new Error('Invalid AAC sampling frequency index.');
+				throw new InvalidRecordingError('Invalid AAC sampling frequency index.');
 			}
 
 			const rawDataBlockCount = (packetData[6]! & 0b11) + 1;
@@ -2835,13 +2867,13 @@ export const getAudioPacketDuration = (
 
 		case 'mp3': {
 			if (packetData.length < MP3_FRAME_HEADER_SIZE) {
-				throw new Error('Invalid MP3 frame header.');
+				throw new InvalidRecordingError('Invalid MP3 frame header.');
 			}
 
 			const word = toDataView(packetData).getUint32(0);
 			const { header } = readMp3FrameHeader(word, null);
 			if (!header) {
-				throw new Error('Invalid MP3 frame header.');
+				throw new InvalidRecordingError('Invalid MP3 frame header.');
 			}
 
 			return header.audioSamplesInFrame / header.sampleRate;
@@ -2893,12 +2925,12 @@ export const getAudioPacketDuration = (
 
 		case 'flac': {
 			if (packetData.length < 4 || ((packetData[0]! << 8) | packetData[1]!) >> 1 !== 0b111111111111100) {
-				throw new Error('Invalid FLAC frame header.');
+				throw new InvalidRecordingError('Invalid FLAC frame header.');
 			}
 
 			const blockSizeOrUncommon = getBlockSizeOrUncommon(packetData[2]! >> 4);
 			if (blockSizeOrUncommon === null) {
-				throw new Error('Invalid FLAC block size.');
+				throw new InvalidRecordingError('Invalid FLAC block size.');
 			}
 
 			// The description is 'fLaC' followed by the STREAMINFO block
@@ -2908,7 +2940,7 @@ export const getAudioPacketDuration = (
 
 			const sampleRateOrUncommon = getSampleRateOrUncommon(packetData[2]! & 0b1111, streamInfoSampleRate);
 			if (sampleRateOrUncommon === null) {
-				throw new Error('Invalid FLAC sample rate.');
+				throw new InvalidRecordingError('Invalid FLAC sample rate.');
 			}
 
 			const slice = FileSlice.tempFromBytes(packetData);
@@ -2917,7 +2949,7 @@ export const getAudioPacketDuration = (
 			const blockSize = readBlockSize(slice, blockSizeOrUncommon);
 			const flacSampleRate = readSampleRate(slice, sampleRateOrUncommon);
 			if (!flacSampleRate) {
-				throw new Error('Invalid FLAC sample rate.');
+				throw new InvalidRecordingError('Invalid FLAC sample rate.');
 			}
 
 			return blockSize / flacSampleRate;
@@ -2929,13 +2961,13 @@ export const getAudioPacketDuration = (
 
 			while (offset < packetData.length) {
 				if (offset + 5 > packetData.length || packetData[offset] !== 0x0b || packetData[offset + 1] !== 0x77) {
-					throw new Error('Invalid AC-3 syncframe.');
+					throw new InvalidRecordingError('Invalid AC-3 syncframe.');
 				}
 
 				const fscod = packetData[offset + 4]! >> 6;
 				const frmsizecod = packetData[offset + 4]! & 0b111111;
 				if (fscod === 3 || 3 * frmsizecod >= AC3_FRAME_SIZES.length) {
-					throw new Error('Invalid AC-3 syncframe.');
+					throw new InvalidRecordingError('Invalid AC-3 syncframe.');
 				}
 
 				duration += AC3_SAMPLES_PER_FRAME / AC3_SAMPLE_RATES[fscod]!;
@@ -2948,7 +2980,7 @@ export const getAudioPacketDuration = (
 		case 'eac3': {
 			const frames = splitEac3AudioFrames(packetData);
 			if (!frames) {
-				throw new Error('Invalid E-AC-3 syncframes.');
+				throw new InvalidRecordingError('Invalid E-AC-3 syncframes.');
 			}
 
 			const fscod = packetData[4]! >> 6;
@@ -2956,7 +2988,7 @@ export const getAudioPacketDuration = (
 				? EAC3_REDUCED_SAMPLE_RATES[(packetData[4]! >> 4) & 0b11]
 				: AC3_SAMPLE_RATES[fscod];
 			if (eac3SampleRate === undefined) {
-				throw new Error('Invalid E-AC-3 sample rate.');
+				throw new InvalidRecordingError('Invalid E-AC-3 sample rate.');
 			}
 
 			const blockCount = frames.reduce((sum, frame) => sum + frame.blockCount, 0);
@@ -2969,7 +3001,7 @@ export const getAudioPacketDuration = (
 				const pcmBlockCount = (((packetData[4]! & 0b1) << 6) | (packetData[5]! >> 2)) + 1;
 				const coreSampleRate = DTS_CORE_SAMPLE_RATES[(packetData[8]! >> 2) & 0b1111]!;
 				if (coreSampleRate === 0) {
-					throw new Error('Invalid DTS sample rate.');
+					throw new InvalidRecordingError('Invalid DTS sample rate.');
 				}
 
 				return DTS_PCM_BLOCK_SAMPLES * pcmBlockCount / coreSampleRate;
@@ -2977,7 +3009,7 @@ export const getAudioPacketDuration = (
 
 			const frameInfo = parseDtsFrame(packetData);
 			if (!frameInfo) {
-				throw new Error('Invalid DTS frame.');
+				throw new InvalidRecordingError('Invalid DTS frame.');
 			}
 
 			return frameInfo.sampleCount / frameInfo.sampleRate;
@@ -2995,7 +3027,7 @@ export const getAudioPacketDuration = (
 					? 2 * (((packetData[offset]! & 0b1111) << 8) | packetData[offset + 1]!)
 					: 0;
 				if (accessUnitLength < 4 || offset + accessUnitLength > packetData.length) {
-					throw new Error('Invalid TrueHD access unit.');
+					throw new InvalidRecordingError('Invalid TrueHD access unit.');
 				}
 
 				duration += 40 / baseSampleRate;

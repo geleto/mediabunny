@@ -153,6 +153,19 @@ export abstract class Source extends EventEmitter<SourceEvents> {
 		return result;
 	}
 
+	/** Reads a bounded range from this source's existing cache and I/O owner. Returns null at EOF. */
+	async readBytes(start: number, length: number): Promise<Uint8Array | null> {
+		if (this._disposed) throw new InputDisposedError();
+		if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(length)
+			|| length < 0 || !Number.isSafeInteger(start + length)) throw new RangeError('Invalid source byte range.');
+		if (!length) return new Uint8Array(0);
+		const result = await this._read(start, start + length, DEFAULT_MIN_READ_POSITION, DEFAULT_MAX_READ_POSITION);
+		if (!result) return null;
+		const offset = start - result.offset;
+		if (offset < 0 || offset + length > result.bytes.length) return null;
+		return result.bytes.slice(offset, offset + length);
+	}
+
 	/**
 	 * Returns a new {@link RangedSource} that maps data onto this source using the given offset and length. If a length
 	 * is not provided, the ranged source spans until the end of this source's data.
@@ -1856,6 +1869,9 @@ export type ReadableStreamSourceOptions = {
 	handleUnhandledError?: (error: unknown) => unknown;
 };
 
+/** A sequential source no longer holds the requested bytes. */
+export class SourceCacheMissError extends Error {}
+
 /**
  * A source backed by a [`ReadableStream`](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream) of
  * `Uint8Array`, representing an append-only byte stream of unknown length. This is the source to use for incrementally
@@ -1936,6 +1952,10 @@ export class ReadableStreamSource extends Source {
 			return null;
 		}
 
+		// A large stream chunk can contain bytes far outside the retained window.
+		// Base rewind eligibility on requested bytes reached, independent of chunk boundaries.
+		const reached = Math.min(this._maxRequestedIndex, this._currentIndex);
+		if (start < reached - this._maxCacheSize) this._throwDueToCacheMiss();
 		this._maxRequestedIndex = Math.max(this._maxRequestedIndex, end);
 
 		const cacheStartIndex = binarySearchLessOrEqual(this._cache, start, x => x.start);
@@ -2026,7 +2046,7 @@ export class ReadableStreamSource extends Source {
 
 	/** @internal */
 	_throwDueToCacheMiss() {
-		throw new Error(this._cacheMissErrorMessage);
+		throw new SourceCacheMissError(this._cacheMissErrorMessage);
 	}
 
 	/** @internal */
@@ -2087,7 +2107,7 @@ export class ReadableStreamSource extends Source {
 			// is being requested, we'd unnecessarily evict data that we still might need.
 			while (this._cache.length > 0) {
 				const firstEntry = this._cache[0]!;
-				const distance = this._maxRequestedIndex - firstEntry.end;
+				const distance = Math.min(this._maxRequestedIndex, endIndex) - firstEntry.end;
 
 				if (distance <= this._maxCacheSize) {
 					break;

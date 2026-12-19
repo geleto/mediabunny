@@ -708,6 +708,34 @@ export const HLS_FORMATS: InputFormat[] = [HLS, MP4, QTFF, MP3, ADTS, MPEG_TS];
  * @public
  */
 export type InputFormatOptions = {
+	flac?: {
+		/** Check headers, frame CRCs, frame order and any nonzero STREAMINFO sample count. */
+		requireCompleteData?: boolean;
+		/** Skip descriptive ID3, Vorbis comments and picture blocks. */
+		skipMetadataTags?: boolean;
+	};
+	matroska?: {
+		requireCompleteData?: boolean;
+		/**
+		 * Emit complete unlaced Opus blocks during sequential playback of a single-track recording.
+		 * Defaults to true for open clusters on forward-only sources.
+		 */
+		progressiveOpus?: boolean;
+		/** Skip leading descriptive tags and attachments during track inspection. */
+		skipMetadataTags?: boolean;
+	};
+	ogg?: {
+		/** Reject a later logical link when the selected stream ends. */
+		requireSingleLink?: boolean;
+		/** Require consecutive pages and an intact end of stream for the selected track. */
+		requireCompleteData?: boolean;
+	};
+	wave?: {
+		/** Require each data chunk to contain whole sample frames and match its finalized size. */
+		requireCompleteData?: boolean;
+		/** Skip descriptive LIST and ID3 tags. */
+		skipMetadataTags?: boolean;
+	};
 	/** ISOBMFF-specific configuration. */
 	isobmff?: IsobmffInputFormatOptions;
 	/** HLS-specific configuration. */
@@ -720,6 +748,11 @@ export type InputFormatOptions = {
  * @public
  */
 export type IsobmffInputFormatOptions = {
+	/** Reject missing bytes of a declared sample instead of shortening the track. */
+	requireCompleteData?: boolean;
+	/** Read movie structure incrementally and omit descriptive tags. Playback timing metadata is retained. */
+	skipMetadataTags?: boolean;
+
 	/**
 	 * A callback that gets invoked for each key ID required for sample content decryption. The key ID is provided as a
 	 * 32-character lowercase hexadecimal string.
@@ -764,9 +797,41 @@ export const validateInputFormatOptions = (options: InputFormatOptions, prefix: 
 	if (!options || typeof options !== 'object') {
 		throw new TypeError(`${prefix}, when provided, must be an object.`);
 	}
+	for (const format of ['flac', 'ogg', 'wave'] as const) {
+		const settings = options[format];
+		if (settings !== undefined && (!settings || typeof settings !== 'object' || (
+			settings.requireCompleteData !== undefined && typeof settings.requireCompleteData !== 'boolean'
+		))) throw new TypeError(`${prefix}.${format} must be an object with an optional boolean requireCompleteData.`);
+	}
+	if (options.ogg?.requireSingleLink !== undefined && typeof options.ogg.requireSingleLink !== 'boolean') {
+		throw new TypeError(`${prefix}.ogg.requireSingleLink must be a boolean.`);
+	}
+	for (const format of ['flac', 'wave'] as const) {
+		const value = options[format]?.skipMetadataTags;
+		if (value !== undefined && typeof value !== 'boolean') {
+			throw new TypeError(`${prefix}.${format}.skipMetadataTags must be a boolean.`);
+		}
+	}
+	if (options.matroska !== undefined) {
+		if (!options.matroska || typeof options.matroska !== 'object') {
+			throw new TypeError(`${prefix}.matroska must be an object.`);
+		}
+		for (const key of ['skipMetadataTags', 'progressiveOpus', 'requireCompleteData'] as const) {
+			if (options.matroska[key] !== undefined && typeof options.matroska[key] !== 'boolean') {
+				throw new TypeError(`${prefix}.matroska.${key} must be a boolean.`);
+			}
+		}
+	}
 	if (options.isobmff !== undefined) {
 		if (!options.isobmff || typeof options.isobmff !== 'object') {
 			throw new TypeError(`${prefix}.isobmff, when provided, must be an object.`);
+		}
+		if (options.isobmff.requireCompleteData !== undefined
+			&& typeof options.isobmff.requireCompleteData !== 'boolean') {
+			throw new TypeError(`${prefix}.isobmff.requireCompleteData must be a boolean.`);
+		}
+		if (options.isobmff.skipMetadataTags !== undefined && typeof options.isobmff.skipMetadataTags !== 'boolean') {
+			throw new TypeError(`${prefix}.isobmff.skipMetadataTags, when provided, must be a boolean.`);
 		}
 		if (options.isobmff.resolveKeyId !== undefined && typeof options.isobmff.resolveKeyId !== 'function') {
 			throw new TypeError(`${prefix}.isobmff.resolveKeyId, when provided, must be a function.`);

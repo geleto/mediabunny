@@ -891,6 +891,14 @@ export const guessDescriptionForAudio = (decoderConfig: AudioDecoderConfig): Uin
 	}
 };
 
+/** AAC access-unit length at the core sample rate for LC and its SBR/PS extensions. */
+export const getAacLcFrameLayout = (decoderConfig: AudioDecoderConfig) => {
+	if (!decoderConfig.description) return null;
+	const { coreObjectType, coreSampleRate, frameLength }
+		= parseAacAudioSpecificConfig(toUint8Array(decoderConfig.description));
+	return coreObjectType === 2 && coreSampleRate ? { sampleRate: coreSampleRate, frameLength } : null;
+};
+
 export const getAudioPreRollDuration = (codec: AudioCodec, decoderConfig: AudioDecoderConfig) => {
 	switch (codec) {
 		case 'aac': {

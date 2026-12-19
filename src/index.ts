@@ -6,6 +6,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+/// <reference lib="esnext.disposable" />
 /// <reference types="dom-mediacapture-transform" preserve="true" />
 /// <reference types="dom-webcodecs" preserve="true" />
 
@@ -163,6 +164,7 @@ export {
 	type FilePath,
 	type MaybePromise,
 } from './misc';
+export { InvalidRecordingError } from './misc';
 export {
 	Logging,
 	LogLevel,
@@ -203,6 +205,7 @@ export {
 	type StreamSourceOptions,
 	RangedSource,
 	ReadableStreamSource,
+	SourceCacheMissError,
 	type ReadableStreamSourceOptions,
 	UrlSource,
 	type UrlSourceOptions,

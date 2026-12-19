@@ -6,7 +6,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-import { parsePcmCodec, PCM_AUDIO_CODECS, PcmAudioCodec, VideoCodec, AudioCodec, OPUS_SAMPLE_RATE } from './codec';
+import {
+	getAacLcFrameLayout, parsePcmCodec, PCM_AUDIO_CODECS, PcmAudioCodec, VideoCodec, AudioCodec, OPUS_SAMPLE_RATE,
+} from './codec';
 import {
 	addAvcBitstreamRestriction,
 	AvcNalUnitType,
@@ -20,7 +22,8 @@ import {
 	iterateAvcNalUnits,
 	iterateHevcNalUnits,
 	parseAvcSps,
-	parseOpusIdentificationHeader,
+	getOpusPreSkip,
+	OpusPacketClock,
 	sanitizeHevcPacketForChromium,
 	serializeAvcDecoderConfigurationRecord,
 } from './codec-data';
@@ -49,7 +52,6 @@ import {
 	promiseWithResolvers,
 	removeItem,
 	Rotation,
-	roundToDivisor,
 	toAsyncIterator,
 	toDataView,
 	toUint8Array,
@@ -444,6 +446,7 @@ export class EncodedPacketSink {
 			async throw(error) {
 				throw error;
 			},
+			async [Symbol.asyncDispose]() { await this.return(); },
 			[Symbol.asyncIterator]() {
 				return this;
 			},
@@ -465,7 +468,7 @@ abstract class DecoderWrapper<
 
 	abstract getDecodeQueueSize(): number;
 	abstract decode(packet: EncodedPacket): void;
-	abstract flush(): Promise<void>;
+	abstract flush(atEnd?: boolean): Promise<void>;
 	abstract close(): void;
 }
 
@@ -633,7 +636,7 @@ export abstract class BaseMediaSampleSink<
 			await packets.return();
 
 			if (!terminated && !this._track.input._disposed) {
-				await decoder.flush();
+				await decoder.flush(!ended);
 			}
 
 			if (!firstSampleQueued && lastSample) {
@@ -694,6 +697,7 @@ export abstract class BaseMediaSampleSink<
 				await this.return(); // Like a generator function, a throw() ends the iteration
 				throw error;
 			},
+			async [Symbol.asyncDispose]() { await this.return(); },
 			[Symbol.asyncIterator]() {
 				return this;
 			},
@@ -993,6 +997,7 @@ export abstract class BaseMediaSampleSink<
 				await this.return();
 				throw error;
 			},
+			async [Symbol.asyncDispose]() { await this.return(); },
 			[Symbol.asyncIterator]() {
 				return this;
 			},
@@ -2439,6 +2444,19 @@ export class CanvasSink {
 
 class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 	decoder: AudioDecoder | null = null;
+	audioEndTimestamp = Infinity;
+	// Some WebCodecs decoders flatten timestamp gaps. Anchor coded sample
+	// positions to actual discontinuities, retaining one packet for lookahead.
+	aacFrameDuration = 0;
+	private aacRounding = 0;
+	private aacSkip = 0;
+	private opusClock: OpusPacketClock | null;
+	pendingPacket: EncodedPacket | null = null;
+	codedTime = 0;
+	decodedTime = 0;
+	nextPacketTime: number | null = null;
+	timeOffset = 0;
+	anchors: { position: number; timestamp: number }[] = [];
 
 	customDecoder: CustomAudioDecoder | null = null;
 	customDecoderCallSerializer = new CallSerializer();
@@ -2459,7 +2477,8 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 		onSample: (sample: AudioSample) => unknown,
 		onError: (error: unknown) => unknown,
 		codec: AudioCodec,
-		decoderConfig: AudioDecoderConfig,
+		private readonly decoderConfig: AudioDecoderConfig,
+		resolution: number,
 	) {
 		super(onSample, onError);
 
@@ -2467,9 +2486,19 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 		this.referencePacketIndex = codec === 'vorbis' ? 1 : 0;
 
 		// WebCodecs impls discards the preskip (correct) but doesn't advance the timestamp (incorrect)
-		const opusPreSkip = codec === 'opus' && decoderConfig.description
-			? parseOpusIdentificationHeader(toUint8Array(decoderConfig.description)).preSkip / OPUS_SAMPLE_RATE
-			: 0;
+		const opusPreSkip = codec === 'opus' ? getOpusPreSkip(decoderConfig) : 0;
+		this.opusClock = codec === 'opus' && resolution && resolution < OPUS_SAMPLE_RATE
+			? new OpusPacketClock(resolution, opusPreSkip)
+			: null;
+
+		const aac = codec === 'aac' && getAacLcFrameLayout(decoderConfig);
+		if (aac) {
+			this.aacFrameDuration = aac.frameLength / aac.sampleRate;
+			// Adjacent packet positions can round in opposite directions on a millisecond clock.
+			if (resolution && resolution < aac.sampleRate && (aac.frameLength * resolution) % aac.sampleRate) {
+				this.aacRounding = 1 / resolution;
+			}
+		}
 
 		const sampleHandler = (sample: AudioSample) => {
 			if (sample.numberOfFrames === 0) {
@@ -2502,6 +2531,52 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 			const sampleRate = decoderConfig.sampleRate;
 			sample.setTimestamp(Math.round(preciseTimestamp * sampleRate) / sampleRate);
 
+			if ((this.aacFrameDuration || this.opusClock) && !this.customDecoder) {
+				const start = this.decodedTime;
+				this.decodedTime += sample.duration;
+				let from = Math.min(this.aacSkip, sample.numberOfFrames);
+				this.aacSkip -= from;
+				while (this.anchors.length) {
+					const anchor = this.anchors[0]!;
+					const frame = Math.round((anchor.position - start) * sample.sampleRate);
+					if (frame >= sample.numberOfFrames) break;
+					if (frame > from) {
+						const part = sample.trim(from, frame);
+						part.setTimestamp(start + from / sample.sampleRate + this.timeOffset);
+						onSample(part);
+						from = frame;
+					}
+					this.timeOffset = anchor.timestamp - anchor.position;
+					this.anchors.shift();
+				}
+				if (from === sample.numberOfFrames) {
+					sample.close();
+					return;
+				}
+				if (from) {
+					const original = sample;
+					try {
+						sample = original.trim(from);
+					} finally {
+						original.close();
+					}
+				}
+				sample.setTimestamp(start + from / sample.sampleRate + this.timeOffset);
+			}
+
+			const keep = Math.round((this.audioEndTimestamp - sample.timestamp) * sample.sampleRate);
+			if (keep <= 0) {
+				sample.close();
+				return;
+			}
+			if (keep < sample.numberOfFrames) {
+				const original = sample;
+				try {
+					sample = original.trim(0, keep);
+				} finally {
+					original.close();
+				}
+			}
 			onSample(sample);
 		};
 
@@ -2562,6 +2637,21 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 	}
 
 	decode(packet: EncodedPacket) {
+		if ((this.aacFrameDuration || this.opusClock) && !this.customDecoder) {
+			const previous = this.pendingPacket;
+			this.pendingPacket = packet;
+			if (!previous) return;
+			packet = previous;
+		}
+		this.submitPacket(packet);
+	}
+
+	private submitPacket(packet: EncodedPacket, atEnd = false) {
+		if (packet.sideData.audioEndTimestamp !== undefined) {
+			this.audioEndTimestamp = packet.sideData.audioEndTimestamp;
+		} else if (packet.sideData.audioDiscardSamples) {
+			this.audioEndTimestamp = packet.timestamp + packet.duration;
+		}
 		if (this.customDecoder) {
 			this.customDecoderQueueSize++;
 			void this.customDecoderCallSerializer
@@ -2574,6 +2664,37 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 		} else {
 			assert(this.decoder);
 
+			if (this.aacFrameDuration || this.opusClock) {
+				const opus = this.opusClock?.advance(packet.timestamp, packet.data, this.pendingPacket?.timestamp);
+				const duration = opus?.duration ?? this.aacFrameDuration;
+				const start = opus?.start ?? packet.timestamp;
+				if (opus) {
+					const discard = packet.sideData.audioDiscardSamples
+						?? (atEnd
+							? Math.round((packet.sideData.audioDiscardPaddingNs ?? 0) * OPUS_SAMPLE_RATE / 1e9)
+							: 0);
+					if (discard > 0 && discard < opus.duration * OPUS_SAMPLE_RATE) {
+						this.audioEndTimestamp = start + opus.duration - discard / OPUS_SAMPLE_RATE;
+					}
+				}
+				if (this.nextPacketTime === null) {
+					// WebCodecs consumes Opus pre-skip itself. Matroska AAC carries its delay outside the codec.
+					this.aacSkip = this.aacFrameDuration
+						? Math.round((packet.sideData.audioCodecDelay ?? 0) * this.decoderConfig.sampleRate)
+						: 0;
+					this.decodedTime = this.opusClock?.preSkip ?? 0;
+					this.nextPacketTime = start;
+					this.anchors.push({ position: 0, timestamp: start });
+				} else {
+					const gap = start - this.nextPacketTime;
+					if (gap > this.aacRounding + 1e-8) {
+						this.nextPacketTime += gap;
+						this.anchors.push({ position: this.codedTime, timestamp: this.nextPacketTime });
+					}
+				}
+				this.nextPacketTime += duration;
+				this.codedTime += duration;
+			}
 			if (this.packetsSinceFlush === 0) {
 				this.inputTimestampShift = -packet.timestamp;
 			}
@@ -2590,7 +2711,19 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 		}
 	}
 
-	async flush() {
+	async flush(atEnd = false) {
+		if (this.pendingPacket) {
+			const packet = this.pendingPacket;
+			this.pendingPacket = null;
+			if (atEnd && this.aacFrameDuration && packet.duration > 0
+				&& (!this.aacRounding || packet.duration + this.aacRounding < this.aacFrameDuration)) {
+				// Measure a short last block from the same sample clock as its decoded start.
+				const aligned = this.nextPacketTime !== null
+					&& Math.abs(packet.timestamp - this.nextPacketTime) <= this.aacRounding;
+				this.audioEndTimestamp = (aligned ? this.nextPacketTime! : packet.timestamp) + packet.duration;
+			}
+			this.submitPacket(packet, atEnd);
+		}
 		if (this.customDecoder) {
 			await this.customDecoderCallSerializer.call(() => this.customDecoder!.flush());
 		} else {
@@ -2599,6 +2732,11 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 		}
 
 		this.currentTimestamp = null;
+		this.audioEndTimestamp = Infinity;
+		this.anchors.length = 0;
+		this.codedTime = this.decodedTime = this.timeOffset = 0;
+		this.nextPacketTime = null;
+		if (this.opusClock) this.opusClock.end = null;
 		this.expectedFirstTimestamp = null;
 		this.packetsSinceFlush = 0;
 		this.inputTimestampShift = 0;
@@ -2631,14 +2769,13 @@ class PcmAudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 	outputFormat: 'u8' | 's16' | 's32' | 'f32';
 	writeOutputValue: (view: DataView, byteOffset: number, value: number) => void;
 
-	// Internal state to accumulate a precise current timestamp based on audio durations, not the (potentially
-	// inaccurate) packet timestamps.
-	currentTimestamp: number | null = null;
+	nextFrame: number | null = null;
 
 	constructor(
 		onSample: (sample: AudioSample) => unknown,
 		onError: (error: unknown) => unknown,
 		public decoderConfig: AudioDecoderConfig,
+		private timeResolution: number,
 	) {
 		super(onSample, onError);
 
@@ -2781,23 +2918,22 @@ class PcmAudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 			this.writeOutputValue(outputView, outputIndex, value);
 		}
 
-		const preciseDuration = numberOfFrames / this.decoderConfig.sampleRate;
-		if (this.currentTimestamp === null || Math.abs(packet.timestamp - this.currentTimestamp) >= preciseDuration) {
-			// We need to sync with the packet timestamp again
-			this.currentTimestamp = packet.timestamp;
-		}
-
-		const preciseTimestamp = this.currentTimestamp;
-		this.currentTimestamp += preciseDuration;
-
 		const sampleRate = this.decoderConfig.sampleRate;
+		const tick = Math.round(packet.timestamp * this.timeResolution);
+		// Compare integer frames with the container tick. Either rounding at exactly half a tick is continuous.
+		if (this.nextFrame === null
+			|| Math.abs(this.nextFrame * this.timeResolution - tick * sampleRate) > sampleRate / 2) {
+			this.nextFrame = Math.round(packet.timestamp * sampleRate);
+		}
+		const timestamp = this.nextFrame / sampleRate;
+		this.nextFrame += numberOfFrames;
 		const audioSample = new AudioSample({
 			format: this.outputFormat,
 			data: outputBuffer,
 			numberOfChannels: this.decoderConfig.numberOfChannels,
 			sampleRate,
 			numberOfFrames,
-			timestamp: roundToDivisor(preciseTimestamp, sampleRate),
+			timestamp,
 			_doNotCopy: true,
 		});
 
@@ -2805,7 +2941,7 @@ class PcmAudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 	}
 
 	async flush() {
-		this.currentTimestamp = null;
+		this.nextFrame = null;
 	}
 
 	close() {
@@ -2854,9 +2990,10 @@ export class AudioSampleSink extends BaseMediaSampleSink<AudioSample> {
 		assert(codec && decoderConfig);
 
 		if ((PCM_AUDIO_CODECS as readonly string[]).includes(decoderConfig.codec)) {
-			return new PcmAudioDecoderWrapper(onSample, onError, decoderConfig);
+			return new PcmAudioDecoderWrapper(onSample, onError, decoderConfig, await this._track.getTimeResolution());
 		} else {
-			return new AudioDecoderWrapper(onSample, onError, codec, decoderConfig);
+			const clock = codec === 'opus' || codec === 'aac' ? await this._track.getTimeResolution() : 0;
+			return new AudioDecoderWrapper(onSample, onError, codec, decoderConfig, clock);
 		}
 	}
 

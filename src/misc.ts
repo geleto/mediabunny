@@ -9,6 +9,9 @@
 import { Bitstream } from '../shared/bitstream';
 import { Logging } from './logging';
 
+/** A recording failure with a fixed, caller-safe diagnostic. */
+export class InvalidRecordingError extends Error {}
+
 export function assert(x: unknown): asserts x {
 	if (!x) {
 		throw new Error('Assertion failed.');
@@ -740,6 +743,7 @@ export const mapAsyncGenerator = <T, U>(
 		throw(error) {
 			return generator.throw(error) as ReturnType<AsyncGenerator<U, void, unknown>['throw']>;
 		},
+		async [Symbol.asyncDispose]() { await this.return(); },
 		[Symbol.asyncIterator]() {
 			return this;
 		},
