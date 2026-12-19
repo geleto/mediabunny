@@ -10,6 +10,7 @@ import {
 	CustomSource,
 	EncodedPacketSink,
 	Input,
+	InvalidRecordingError,
 	ReadableStreamSource,
 	Source,
 } from '../../src/index.js';
@@ -604,7 +605,7 @@ test('MP4: Sample table failing to parse', async () => {
 	const firstError = await sink.getFirstPacket().catch((error: unknown) => error);
 	const secondError = await sink.getFirstPacket().catch((error: unknown) => error);
 
-	expect(firstError).toBeInstanceOf(RangeError);
+	expect(firstError).toBeInstanceOf(InvalidRecordingError);
 	expect(secondError).toEqual(firstError);
 });
 

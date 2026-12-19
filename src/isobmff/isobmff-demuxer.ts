@@ -6,6 +6,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+import { InvalidRecordingError } from '../misc';
 import { TrackType } from '../output';
 import { parseAacAudioSpecificConfig } from '../../shared/aac-misc';
 import {
@@ -125,6 +126,7 @@ import { AC3_SAMPLE_RATES } from '../../shared/ac3-misc';
 import { Bitstream } from '../../shared/bitstream';
 import { Aes128CbcContext } from '../aes';
 import { Logging } from '../logging';
+import { ReadableStreamSource, UrlSource } from '../source';
 
 const TRUEHD_CHANNEL_ASSIGNMENT_COUNTS = [2, 1, 1, 2, 2, 2, 2, 1, 1, 2, 2, 1, 1];
 
@@ -337,6 +339,199 @@ type SampleEncryptionAuxInfo = {
 
 // Anything beyond this is malicious
 const MAX_BOX_NESTING_DEPTH = 64;
+const MOVIE_READ_BYTES = 32 * 1024;
+const MAX_MOVIE_CONFIG_BYTES = 1024 * 1024;
+const SAMPLE_TABLE_BOXES = new Set(['stts', 'ctts', 'stsz', 'stz2', 'stss', 'stsc', 'stco', 'co64']);
+const MOVIE_LEAF_BOXES = new Set([
+	'mvhd', 'tkhd', 'mdhd', 'hdlr', 'mehd', 'trex', 'pssh', 'saiz', 'saio',
+	'frma', 'schm', 'tenc', 'avcC', 'hvcC', 'vpcC', 'av1C', 'colr', 'pasp', 'btrt',
+	'esds', 'enda', 'pcmC', 'srat', 'dOps', 'dfLa', 'dac3', 'dec3', 'ddts', 'dmlp',
+]);
+const MOVIE_LEAF_PREFIX_LENGTHS: Record<string, number> = {
+	mvhd: 84, tkhd: 96, mdhd: 36, hdlr: 12, mehd: 12, trex: 24,
+};
+
+type MovieReadRequest = { position: number; length: number } | { children: { start: number; end: number } };
+type MovieRead<T> = Generator<MovieReadRequest, T, FileSlice | undefined>;
+type MovieBox = NonNullable<ReturnType<typeof readBoxHeader>> & { start: number; contentStart: number; end: number };
+
+const createSampleTable = (): SampleTable => ({
+	sampleTimingEntries: [],
+	sampleCompositionTimeOffsets: [],
+	sampleSizes: [],
+	sampleCount: 0,
+	cumulativeSampleSizes: null,
+	keySampleIndices: null,
+	chunkOffsets: [],
+	sampleToChunk: [],
+	sortedCompositionTimeOffsets: null,
+});
+
+function* readMoviePrefix(position: number, end: number, length: number): MovieRead<FileSlice> {
+	if (length > end - position) throw new InvalidRecordingError('Incomplete ISOBMFF box fields.');
+	const slice = yield { position, length };
+	assert(slice);
+	return slice;
+}
+
+function* readMovieRows(
+	position: number,
+	end: number,
+	count: number,
+	width: number,
+	readRow: (slice: FileSlice) => void | false,
+): MovieRead<void> {
+	if (count * width > end - position) throw new InvalidRecordingError('Incomplete ISOBMFF table entries.');
+	const rowsPerRead = Math.floor(MOVIE_READ_BYTES / width);
+	for (let remaining = count; remaining > 0;) {
+		const rows = Math.min(remaining, rowsPerRead);
+		const length = rows * width;
+		const slice = yield* readMoviePrefix(position, end, length);
+		for (let i = 0; i < rows; i++) if (readRow(slice) === false) return;
+		position += length;
+		remaining -= rows;
+	}
+}
+
+function* readEditList(track: InternalTrack, position: number, end: number): MovieRead<void> {
+	const header = yield* readMoviePrefix(position, end, 8);
+	const wide = readU8(header) === 1;
+	header.skip(3); // Flags
+	const entryCount = readU32Be(header);
+	let found = false;
+	let previousSegmentDurations = 0;
+	yield* readMovieRows(header.filePos, end, entryCount, wide ? 20 : 12, (slice) => {
+		const segmentDuration = wide ? readU64Be(slice) : readU32Be(slice);
+		const mediaTime = wide ? readI64Be(slice) : readI32Be(slice);
+		const mediaRate = readFixed_16_16(slice);
+		if (found) {
+			Logging._warn('Unsupported edit list: multiple edits are not currently supported. Only using first edit.');
+			return false;
+		}
+		if (mediaTime === -1) {
+			previousSegmentDurations += segmentDuration;
+			return;
+		}
+		if (mediaRate !== 1) {
+			Logging._warn('Unsupported edit list entry: media rate must be 1.');
+			return false;
+		}
+		track.editListPreviousSegmentDurations = previousSegmentDurations;
+		track.timestampOffset = mediaTime;
+		found = true;
+	});
+}
+
+function* readSampleTableBox(table: SampleTable, name: string, position: number, end: number): MovieRead<void> {
+	const header = yield* readMoviePrefix(position, end, name === 'stsz' || name === 'stz2' ? 12 : 8);
+	header.skip(4); // Version and flags
+	if (name === 'stsz') {
+		const defaultSize = readU32Be(header);
+		const count = readU32Be(header);
+		if (defaultSize !== 0) table.sampleSizes.push(defaultSize);
+		else {
+			yield* readMovieRows(header.filePos, end, count, 4, (slice) => {
+				table.sampleSizes.push(readU32Be(slice));
+			});
+		}
+		table.sampleCount = count;
+		return;
+	}
+	if (name === 'stz2') {
+		header.skip(3); // Reserved
+		const fieldSize = readU8(header);
+		const count = readU32Be(header);
+		if (fieldSize !== 4 && fieldSize !== 8 && fieldSize !== 16) {
+			throw new InvalidRecordingError(`Invalid stz2 box: unsupported field size ${fieldSize}.`);
+		}
+		const packed = fieldSize === 4;
+		let remaining = count;
+		const rows = packed ? Math.ceil(count / 2) : count;
+		yield* readMovieRows(header.filePos, end, rows, fieldSize === 16 ? 2 : 1, (slice) => {
+			const value = fieldSize === 16 ? readU16Be(slice) : readU8(slice);
+			if (packed) {
+				table.sampleSizes.push(value >>> 4);
+				if (--remaining > 0) {
+					table.sampleSizes.push(value & 15);
+					remaining--;
+				}
+			} else table.sampleSizes.push(value);
+		});
+		table.sampleCount = count;
+		return;
+	}
+
+	const count = readU32Be(header);
+	switch (name) {
+		case 'stts': {
+			let currentIndex = 0;
+			let currentTimestamp = 0;
+			yield* readMovieRows(header.filePos, end, count, 8, (slice) => {
+				const sampleCount = readU32Be(slice);
+				const delta = readU32Be(slice);
+				table.sampleTimingEntries.push({
+					startIndex: currentIndex, startDecodeTimestamp: currentTimestamp, count: sampleCount, delta,
+				});
+				currentIndex += sampleCount;
+				currentTimestamp += sampleCount * delta;
+			});
+		}; break;
+		case 'ctts': {
+			let sampleIndex = 0;
+			yield* readMovieRows(header.filePos, end, count, 8, (slice) => {
+				const sampleCount = readU32Be(slice);
+				const offset = readI32Be(slice);
+				table.sampleCompositionTimeOffsets.push({
+					startIndex: sampleIndex, count: sampleCount, offset,
+					startTimestamp: -1, lastTimestamp: -1, maxLastTimestamp: -1,
+				});
+				sampleIndex += sampleCount;
+			});
+		}; break;
+		case 'stss': {
+			const indices: number[] = [];
+			yield* readMovieRows(header.filePos, end, count, 4, (slice) => {
+				indices.push(readU32Be(slice) - 1);
+			});
+			indices.sort((a, b) => a - b);
+			// Some files omit the first key sample.
+			if (indices[0] !== 0) indices.unshift(0);
+			table.keySampleIndices = indices;
+		}; break;
+		case 'stsc': {
+			let skippedEntryCount = 0;
+			yield* readMovieRows(header.filePos, end, count, 12, (slice) => {
+				const startChunkIndex = readU32Be(slice) - 1;
+				const samplesPerChunk = readU32Be(slice);
+				const sampleDescriptionIndex = readU32Be(slice);
+				const previous = last(table.sampleToChunk);
+				if (previous && startChunkIndex <= previous.startChunkIndex) {
+					skippedEntryCount++;
+					return;
+				}
+				const startSampleIndex = previous
+					? previous.startSampleIndex
+					+ (startChunkIndex - previous.startChunkIndex) * previous.samplesPerChunk
+					: 0;
+				table.sampleToChunk.push({
+					startSampleIndex, startChunkIndex, samplesPerChunk, sampleDescriptionIndex,
+				});
+			});
+			if (skippedEntryCount > 0) {
+				Logging._warn(
+					`Skipped ${skippedEntryCount} stsc entries with non-increasing chunk indices.`,
+				);
+			}
+		}; break;
+		case 'stco':
+		case 'co64': {
+			const wide = name === 'co64';
+			yield* readMovieRows(header.filePos, end, count, wide ? 8 : 4, (slice) => {
+				table.chunkOffsets.push(wide ? readU64Be(slice) : readU32Be(slice));
+			});
+		}; break;
+	}
+}
 
 export class IsobmffDemuxer extends Demuxer {
 	reader: Reader;
@@ -354,6 +549,7 @@ export class IsobmffDemuxer extends Demuxer {
 	currentMetadataKeys: Map<number, string> | null = null;
 
 	isFragmented = false;
+	fragmentScanStart = 0;
 	fragmentTrackDefaults = new Map<number, FragmentTrackDefaults>();
 	psshBoxes: PsshBox[] = [];
 	currentFragment: Fragment | null = null;
@@ -428,15 +624,30 @@ export class IsobmffDemuxer extends Demuxer {
 				} else if (boxInfo.name === 'moov') {
 					// Found moov, load it
 
-					let moovSlice = this.reader.requestSlice(slice.filePos, boxInfo.contentSize);
-					if (isThenable(moovSlice)) moovSlice = await moovSlice;
-					if (!moovSlice) break;
+					if (this.input._formatOptions.isobmff?.skipMetadataTags) {
+						const end = startPos + boxInfo.totalSize;
+						if (!Number.isSafeInteger(end)
+							|| (this.reader.fileSize !== null && end > this.reader.fileSize)) {
+							throw new InvalidRecordingError('Invalid or incomplete moov box.');
+						}
+						await this.readMovieBoxes(slice.filePos, end, 0);
+						// A forward-only source must have the declared bytes even if the last box was skipped.
+						const available = this.reader.fileSize;
+						if (available === null && boxInfo.contentSize > 0) await this.readMovieSpan(end - 1, 1);
+						else if (available !== null && end > available) {
+							throw new InvalidRecordingError('Invalid or incomplete moov box.');
+						}
+					} else {
+						let moovSlice = this.reader.requestSlice(slice.filePos, boxInfo.contentSize);
+						if (isThenable(moovSlice)) moovSlice = await moovSlice;
+						if (!moovSlice) break;
 
-					this.moovSlice = moovSlice;
-					this.readContiguousBoxes(this.moovSlice);
+						this.moovSlice = moovSlice;
+						this.readContiguousBoxes(this.moovSlice);
+					}
 
 					if (this.movieTimescale === -1) {
-						throw new Error('Invalid moov box: missing mvhd box.');
+						throw new InvalidRecordingError('Invalid moov box: missing mvhd box.');
 					}
 
 					// A special metadata tag used by iTunes to communicate priming delay and other things
@@ -463,15 +674,23 @@ export class IsobmffDemuxer extends Demuxer {
 						track.timestampOffset -= Math.round(previousSegmentDurationsInSeconds * track.timescale);
 					}
 
+					const source = this.reader.source;
+					const forwardOnly = source instanceof ReadableStreamSource
+						|| (source instanceof UrlSource && source._sequentialBacking !== null);
+					// A size from HTTP does not make a sequential response seekable. Looking for an index at EOF
+					// would evict the first fragments before the caller can read them.
 					lookForMfraBox = this.isFragmented
+						&& !forwardOnly
 						&& this.reader.fileSize !== null
 						&& this.reader.fileSize > startPos + boxInfo.totalSize; // There's more after the moov box
+					// Earlier boxes contain no fragments and may already have left the cache.
+					this.fragmentScanStart = startPos + boxInfo.totalSize;
 					foundMovieBoxes = true;
 
 					break;
 				} else if (boxInfo.name === 'moof') {
 					if (!this.input._initInput) {
-						throw new Error(
+						throw new InvalidRecordingError(
 							'"moof" box encountered with no "moov" box present; this file is likely a Segment as'
 							+ ' described in ISO/IEC 14496-12 Section 8.16. A separate init file that contains a "moov"'
 							+ ' box is required to read this file, please provide it using InputOptions.initInput.',
@@ -491,7 +710,7 @@ export class IsobmffDemuxer extends Demuxer {
 
 			if (!foundMovieBoxes) {
 				if (!this.input._initInput) {
-					throw new Error('No "moov" box found; the file is invalid or incomplete.');
+					throw new InvalidRecordingError('No "moov" box found; the file is invalid or incomplete.');
 				}
 
 				// A segment file is allowed to hold zero fragments, in which case there's no moof box to key off of.
@@ -523,11 +742,15 @@ export class IsobmffDemuxer extends Demuxer {
 
 						if (boxInfo && boxInfo.name === 'mfra') {
 							// We found the mfra box, allowing for much better random access. Let's parse it.
-							let mfraSlice = this.reader.requestSlice(mfraHeaderSlice.filePos, boxInfo.contentSize);
-							if (isThenable(mfraSlice)) mfraSlice = await mfraSlice;
-
-							if (mfraSlice) {
-								this.readContiguousBoxes(mfraSlice);
+							if (this.input._formatOptions.isobmff?.skipMetadataTags) {
+								const end = potentialMfraPos + boxInfo.totalSize;
+								if (end <= this.reader.fileSize) {
+									await this.readMovieBoxes(mfraHeaderSlice.filePos, end, 0);
+								}
+							} else {
+								let mfraSlice = this.reader.requestSlice(mfraHeaderSlice.filePos, boxInfo.contentSize);
+								if (isThenable(mfraSlice)) mfraSlice = await mfraSlice;
+								if (mfraSlice) this.readContiguousBoxes(mfraSlice);
 							}
 						}
 					}
@@ -548,6 +771,555 @@ export class IsobmffDemuxer extends Demuxer {
 				table.length = writeIndex;
 			}
 		})();
+	}
+
+	private async readMovieSpan(position: number, length: number) {
+		const slice = await this.reader.requestSlice(position, length, position + length + MOVIE_READ_BYTES);
+		if (!slice) throw new InvalidRecordingError('Incomplete ISOBMFF movie metadata.');
+		return slice;
+	}
+
+	private async* movieBoxes(start: number, end: number): AsyncGenerator<MovieBox> {
+		for (let position = start; position <= end - MIN_BOX_HEADER_SIZE;) {
+			const slice = await this.readMovieSpan(position, Math.min(MAX_BOX_HEADER_SIZE, end - position));
+			const box = readBoxHeader(slice);
+			if (!box || box.totalSize > end - position) {
+				throw new InvalidRecordingError('Invalid ISOBMFF movie metadata box.');
+			}
+			const boxEnd = position + box.totalSize;
+			yield { ...box, start: position, contentStart: slice.filePos, end: boxEnd };
+			position = boxEnd;
+		}
+	}
+
+	private async readMovieLeaf(box: MovieBox) {
+		const prefix = MOVIE_LEAF_PREFIX_LENGTHS[box.name] ?? box.contentSize;
+		const length = Math.min(box.totalSize, prefix + box.headerSize);
+		if (length <= MOVIE_READ_BYTES) return this.readMovieSpan(box.start, length);
+		if (length > MAX_MOVIE_CONFIG_BYTES) throw new InvalidRecordingError('ISOBMFF configuration box is too large.');
+
+		// Codec descriptions and encryption configuration can require the whole leaf. Unlike padding, their bytes
+		// are part of the decoded track's structural state. The indexed sample tables are parsed in blocks below.
+		const bytes = new Uint8Array(length);
+		for (let offset = 0; offset < length; offset += MOVIE_READ_BYTES) {
+			const count = Math.min(MOVIE_READ_BYTES, length - offset);
+			bytes.set(readBytes(await this.readMovieSpan(box.start + offset, count), count), offset);
+		}
+		return new FileSlice(bytes, toDataView(bytes), box.start, box.start, box.start + length);
+	}
+
+	private async runMovieRead<T>(parser: MovieRead<T>, depth: number) {
+		let step = parser.next();
+		while (!step.done) {
+			const read = step.value;
+			if ('children' in read) {
+				await this.readMovieBoxes(read.children.start, read.children.end, depth + 1);
+				step = parser.next();
+			} else {
+				step = parser.next(await this.readMovieSpan(read.position, read.length));
+			}
+		}
+		return step.value;
+	}
+
+	private runMovieInSlice<T>(parser: MovieRead<T>, input: FileSlice) {
+		let step = parser.next();
+		while (!step.done) {
+			const read = step.value;
+			if ('children' in read) {
+				this.readContiguousBoxes(input.slice(read.children.start, read.children.end - read.children.start));
+				step = parser.next();
+			} else {
+				step = parser.next(input.slice(read.position, read.length));
+			}
+		}
+		return step.value;
+	}
+
+	private async readMovieBoxes(start: number, end: number, depth: number, table?: SampleTable): Promise<void> {
+		if (depth === MAX_BOX_NESTING_DEPTH) {
+			throw new InvalidRecordingError('Invalid file: boxes are nested too deeply.');
+		}
+		for await (const box of this.movieBoxes(start, end)) {
+			switch (box.name) {
+				case 'mdia':
+				case 'minf':
+				case 'dinf':
+				case 'edts':
+				case 'sinf':
+				case 'schi':
+				case 'wave':
+				case 'mvex': {
+					if (box.name === 'mvex') this.isFragmented = true;
+					await this.readMovieBoxes(box.contentStart, box.end, depth + 1, table);
+				}; break;
+				case 'trak': {
+					if (this.currentTrack) break;
+					const track = this.currentTrack = this.createTrack();
+					try {
+						await this.readMovieBoxes(box.contentStart, box.end, depth + 1);
+						if (track.sampleTable && track.info) this.finishSampleTable(track, track.sampleTable);
+						this.appendTrack(track);
+					} finally {
+						this.currentTrack = null;
+					}
+				}; break;
+				case 'stbl': {
+					const track = this.currentTrack;
+					if (!track) break;
+					track.sampleTableByteOffset = box.start;
+					track.sampleTable = null;
+					const parsed = createSampleTable();
+					await this.readMovieBoxes(box.contentStart, box.end, depth + 1, parsed);
+					track.sampleTable = parsed;
+				}; break;
+				case 'elst': {
+					if (this.currentTrack) {
+						await this.runMovieRead(readEditList(this.currentTrack, box.contentStart, box.end), depth);
+					}
+				}; break;
+				case 'stsd': {
+					await this.runMovieRead(this.readSampleDescriptions(box.contentStart, box.end), depth);
+				}; break;
+				case 'tfra': {
+					await this.runMovieRead(this.readTrackFragmentIndex(box.contentStart, box.end), depth);
+				}; break;
+				case 'udta': {
+					if (this.currentTrack) break;
+					for await (const child of this.movieBoxes(box.contentStart, box.end)) {
+						if (child.name === 'meta') await this.readPrimingMetadata(child);
+					}
+				}; break;
+				case 'meta': {
+					if (!this.currentTrack) await this.readPrimingMetadata(box);
+				}; break;
+				default: {
+					if (table && SAMPLE_TABLE_BOXES.has(box.name)) {
+						await this.runMovieRead(readSampleTableBox(table, box.name, box.contentStart, box.end), depth);
+					} else if (MOVIE_LEAF_BOXES.has(box.name)) {
+						this.traverseBox(await this.readMovieLeaf(box));
+					}
+				}; break;
+			}
+		}
+	}
+
+	private* readTrackFragmentIndex(start: number, end: number): MovieRead<void> {
+		const header = yield* readMoviePrefix(start, end, 8);
+		const wide = readU8(header) === 1;
+		header.skip(3); // Flags
+		const track = this.idToTrack.get(readU32Be(header));
+		if (!track) return;
+
+		const fields = yield* readMoviePrefix(header.filePos, end, 8);
+		const lengths = readU32Be(fields);
+		const trafWidth = ((lengths >>> 4) & 3) + 1;
+		const trunWidth = ((lengths >>> 2) & 3) + 1;
+		const sampleWidth = (lengths & 3) + 1;
+		const count = readU32Be(fields);
+		const readUnsigned = [readU8, readU16Be, readU24Be, readU32Be];
+		const readTrunNumber = readUnsigned[trunWidth - 1]!;
+		const readSampleNumber = readUnsigned[sampleWidth - 1]!;
+		const width = (wide ? 16 : 8) + trafWidth + trunWidth + sampleWidth;
+		yield* readMovieRows(fields.filePos, end, count, width, (slice) => {
+			const timestamp = wide ? readU64Be(slice) : readU32Be(slice);
+			const moofOffset = wide ? readU64Be(slice) : readU32Be(slice);
+			slice.skip(trafWidth); // Track fragment number is not used.
+			const trunNumber = readTrunNumber(slice);
+			const sampleNumber = readSampleNumber(slice);
+			if (trunNumber >= 1 && sampleNumber >= 1) {
+				track.fragmentLookupTable.push({ timestamp, moofOffset, trunNumber, sampleNumber });
+			}
+		});
+		// The table gets sorted and deduplicated once all metadata has been read.
+	}
+
+	private* readSampleDescriptions(start: number, end: number): MovieRead<void> {
+		const track = this.currentTrack;
+		if (!track?.info || track.sampleTable) return;
+
+		const header = yield* readMoviePrefix(start, end, 8);
+		const stsdVersion = readU8(header);
+		header.skip(3); // Flags
+		const entries = readU32Be(header);
+		let position = header.filePos;
+		for (let i = 0; i < entries && position <= end - MIN_BOX_HEADER_SIZE; i++) {
+			const sampleHeader = yield* readMoviePrefix(position, end, Math.min(MAX_BOX_HEADER_SIZE, end - position));
+			const sampleBoxInfo = readBoxHeader(sampleHeader);
+			if (!sampleBoxInfo || sampleBoxInfo.totalSize > end - position) {
+				throw new InvalidRecordingError('Invalid ISOBMFF sample description.');
+			}
+			const sampleBoxEnd = position + sampleBoxInfo.totalSize;
+			const fixedFields = track.info.type === 'video' ? 78 : 64;
+			const slice = yield* readMoviePrefix(
+				sampleHeader.filePos, sampleBoxEnd, Math.min(fixedFields, sampleBoxInfo.contentSize),
+			);
+			track.internalCodecId = sampleBoxInfo.name;
+			const lowercaseBoxName = sampleBoxInfo.name.toLowerCase();
+
+			if (track.info.type === 'video') {
+				slice.skip(6 * 1 + 2 + 2 + 2 + 3 * 4);
+
+				track.info.width = readU16Be(slice);
+				track.info.height = readU16Be(slice);
+				track.info.squarePixelWidth = track.info.width;
+				track.info.squarePixelHeight = track.info.height;
+
+				slice.skip(4 + 4 + 4 + 2 + 32 + 2 + 2);
+
+				track.frmaCodecString = null;
+				if (slice.filePos > sampleBoxEnd) {
+					throw new InvalidRecordingError('Incomplete ISOBMFF sample description.');
+				}
+				yield { children: { start: slice.filePos, end: sampleBoxEnd } };
+
+				const codecName = lowercaseBoxName === 'encv'
+					? track.frmaCodecString
+					: lowercaseBoxName;
+				track.frmaCodecString = null;
+
+				if (
+					codecName === 'avc1' // AVC, parameter sets only in avcC
+					|| codecName === 'avc3' // AVC, parameter sets in avcC and possibly in-band too
+					|| codecName === 'aivx' // XAVC Intra with parameter sets in-band
+					|| codecName === 'xalg' // XAVC Long GOP
+					|| codecName === 'avlg' // Panasonic AVC-LongG
+				) {
+					track.info.codec = 'avc';
+					track.info.avcType = codecName === 'avc3' || codecName === 'aivx'
+						? 3
+						: 1;
+				} else if (codecName === 'hvc1' || codecName === 'hev1') {
+					track.info.codec = 'hevc';
+					track.info.hevcType = codecName;
+				} else if (codecName === 'vp08') {
+					track.info.codec = 'vp8';
+				} else if (codecName === 'vp09') {
+					track.info.codec = 'vp9';
+				} else if (codecName === 'av01') {
+					track.info.codec = 'av1';
+				} else if ((PRORES_FOURCCS as readonly string[]).includes(lowercaseBoxName)) {
+					track.info.codec = 'prores';
+					track.info.proresFormat = lowercaseBoxName as ProresFourCc;
+				} else if (codecName === null) {
+					Logging._warn(`Unknown encrypted video codec due to missing frma box.`);
+				} else {
+					Logging._warn(`Unsupported video codec (sample entry type '${sampleBoxInfo.name}').`);
+				}
+			} else {
+				slice.skip(6 * 1 + 2);
+
+				const version = readU16Be(slice);
+				slice.skip(3 * 2);
+
+				let channelCount = readU16Be(slice);
+				let sampleSize = readU16Be(slice);
+
+				slice.skip(2 * 2);
+
+				// Can't use fixed16_16 as that's signed
+				let sampleRate = readU32Be(slice) / 0x10000;
+				let lpcmFlags: number | null = null;
+
+				if (stsdVersion === 0 && version > 0) {
+					// Additional QuickTime fields
+					if (version === 1) {
+						slice.skip(4);
+						sampleSize = 8 * readU32Be(slice);
+						slice.skip(2 * 4);
+					} else if (version === 2) {
+						slice.skip(4);
+						sampleRate = readF64Be(slice);
+						channelCount = readU32Be(slice);
+						slice.skip(4); // Always 0x7f000000
+
+						sampleSize = readU32Be(slice);
+
+						lpcmFlags = readU32Be(slice);
+
+						slice.skip(2 * 4);
+					}
+				}
+
+				track.info.numberOfChannels = channelCount;
+				// A sample rate that doesn't fit is written as 0, making the media timescale our best guess
+				track.info.sampleRate = sampleRate || track.timescale;
+
+				track.frmaCodecString = null;
+				if (slice.filePos > sampleBoxEnd) {
+					throw new InvalidRecordingError('Incomplete ISOBMFF sample description.');
+				}
+				yield { children: { start: slice.filePos, end: sampleBoxEnd } };
+
+				const codecName = lowercaseBoxName === 'enca'
+					? track.frmaCodecString
+					: lowercaseBoxName;
+				track.frmaCodecString = null;
+
+				// developer.apple.com/documentation/quicktime-file-format/sound_sample_descriptions/
+				if (codecName === 'mp4a') {
+					// The codec is set by the esds box
+				} else if (codecName === '.mp3') {
+					track.info.codec = 'mp3';
+				} else if (codecName === 'opus') {
+					track.info.codec = 'opus';
+					track.info.sampleRate = OPUS_SAMPLE_RATE; // Always the same
+				} else if (codecName === 'flac') {
+					track.info.codec = 'flac';
+				} else if (codecName === 'ulaw') {
+					track.info.codec = 'ulaw';
+				} else if (codecName === 'alaw') {
+					track.info.codec = 'alaw';
+				} else if (codecName === 'ac-3') {
+					track.info.codec = 'ac3';
+				} else if (codecName === 'ec-3') {
+					track.info.codec = 'eac3';
+				} else if ((DTS_FOURCCS as readonly string[]).includes(codecName!)) {
+					track.info.codec = 'dts';
+					track.info.dtsFormat = codecName as DtsFourCc;
+				} else if (codecName === 'mlpa') {
+					track.info.codec = 'truehd';
+				} else if (codecName === 'twos') {
+					if (sampleSize === 8) {
+						track.info.codec = 'pcm-s8';
+					} else if (sampleSize === 16) {
+						track.info.codec = track.info.pcmLittleEndian ? 'pcm-s16' : 'pcm-s16be';
+					} else {
+						Logging._warn(`Unsupported sample size ${sampleSize} for codec 'twos'.`);
+						track.info.codec = null;
+					}
+				} else if (codecName === 'sowt') {
+					if (sampleSize === 8) {
+						track.info.codec = 'pcm-s8';
+					} else if (sampleSize === 16) {
+						track.info.codec = 'pcm-s16';
+					} else {
+						Logging._warn(`Unsupported sample size ${sampleSize} for codec 'sowt'.`);
+						track.info.codec = null;
+					}
+				} else if (codecName === 'raw ') {
+					track.info.codec = 'pcm-u8';
+				} else if (codecName === 'in24') {
+					track.info.codec = track.info.pcmLittleEndian ? 'pcm-s24' : 'pcm-s24be';
+				} else if (codecName === 'in32') {
+					track.info.codec = track.info.pcmLittleEndian ? 'pcm-s32' : 'pcm-s32be';
+				} else if (codecName === 'fl32') {
+					track.info.codec = track.info.pcmLittleEndian ? 'pcm-f32' : 'pcm-f32be';
+				} else if (codecName === 'fl64') {
+					track.info.codec = track.info.pcmLittleEndian ? 'pcm-f64' : 'pcm-f64be';
+				} else if (codecName === 'ipcm') {
+					const pcmSampleSize = track.info.pcmSampleSize;
+
+					if (track.info.pcmLittleEndian) {
+						if (pcmSampleSize === 16) {
+							track.info.codec = 'pcm-s16';
+						} else if (pcmSampleSize === 24) {
+							track.info.codec = 'pcm-s24';
+						} else if (pcmSampleSize === 32) {
+							track.info.codec = 'pcm-s32';
+						} else {
+							Logging._warn(`Invalid ipcm sample size ${pcmSampleSize}.`);
+							track.info.codec = null;
+						}
+					} else {
+						if (pcmSampleSize === 16) {
+							track.info.codec = 'pcm-s16be';
+						} else if (pcmSampleSize === 24) {
+							track.info.codec = 'pcm-s24be';
+						} else if (pcmSampleSize === 32) {
+							track.info.codec = 'pcm-s32be';
+						} else {
+							Logging._warn(`Invalid ipcm sample size ${pcmSampleSize}.`);
+							track.info.codec = null;
+						}
+					}
+				} else if (codecName === 'fpcm') {
+					const pcmSampleSize = track.info.pcmSampleSize;
+
+					if (track.info.pcmLittleEndian) {
+						if (pcmSampleSize === 32) {
+							track.info.codec = 'pcm-f32';
+						} else if (pcmSampleSize === 64) {
+							track.info.codec = 'pcm-f64';
+						} else {
+							Logging._warn(`Invalid fpcm sample size ${pcmSampleSize}.`);
+							track.info.codec = null;
+						}
+					} else {
+						if (pcmSampleSize === 32) {
+							track.info.codec = 'pcm-f32be';
+						} else if (pcmSampleSize === 64) {
+							track.info.codec = 'pcm-f64be';
+						} else {
+							Logging._warn(`Invalid fpcm sample size ${pcmSampleSize}.`);
+							track.info.codec = null;
+						}
+					}
+				} else if (codecName === 'lpcm' && lpcmFlags !== null) {
+					const bytesPerSample = (sampleSize + 7) >> 3;
+					const isFloat = Boolean(lpcmFlags & 1);
+					const isBigEndian = Boolean(lpcmFlags & 2);
+					const sFlags = lpcmFlags & 4 ? -1 : 0; // I guess it means "signed flags" or something?
+
+					if (sampleSize > 0 && sampleSize <= 64) {
+						if (isFloat) {
+							if (sampleSize === 32) {
+								track.info.codec = isBigEndian ? 'pcm-f32be' : 'pcm-f32';
+							} else if (sampleSize === 64) {
+								track.info.codec = isBigEndian ? 'pcm-f64be' : 'pcm-f64';
+							}
+						} else {
+							if (sFlags & (1 << (bytesPerSample - 1))) {
+								if (bytesPerSample === 1) {
+									track.info.codec = 'pcm-s8';
+								} else if (bytesPerSample === 2) {
+									track.info.codec = isBigEndian ? 'pcm-s16be' : 'pcm-s16';
+								} else if (bytesPerSample === 3) {
+									track.info.codec = isBigEndian ? 'pcm-s24be' : 'pcm-s24';
+								} else if (bytesPerSample === 4) {
+									track.info.codec = isBigEndian ? 'pcm-s32be' : 'pcm-s32';
+								}
+							} else {
+								if (bytesPerSample === 1) {
+									track.info.codec = 'pcm-u8';
+								}
+							}
+						}
+					}
+
+					if (track.info.codec === null) {
+						Logging._warn('Unsupported PCM format.');
+					}
+				} else if (codecName === null) {
+					Logging._warn(`Unknown encrypted audio codec due to missing frma box.`);
+				} else {
+					Logging._warn(`Unsupported audio codec (sample entry type '${sampleBoxInfo.name}').`);
+				}
+			}
+
+			position = sampleBoxEnd;
+		}
+	}
+
+	private async readPrimingMetadata(box: MovieBox) {
+		if (box.contentSize < 4) throw new InvalidRecordingError('Invalid ISOBMFF meta box.');
+		const fullBox = readU32Be(await this.readMovieSpan(box.contentStart, 4)) === 0;
+		const appleKey = 'iTunSMPB';
+		const primingKeys = new Set<string>();
+		for await (const child of this.movieBoxes(box.contentStart + (fullBox ? 4 : 0), box.end)) {
+			if (child.name === 'keys') {
+				if (child.contentSize < 8) throw new InvalidRecordingError('Invalid ISOBMFF keys box.');
+				const count = readU32Be(await this.readMovieSpan(child.contentStart + 4, 4));
+				let position = child.contentStart + 8;
+				for (let index = 1; index <= count; index++) {
+					if (position > child.end - 8) throw new InvalidRecordingError('Invalid ISOBMFF metadata key.');
+					const size = readU32Be(await this.readMovieSpan(position, 4));
+					if (size < 8 || size > child.end - position) {
+						throw new InvalidRecordingError('Invalid ISOBMFF metadata key.');
+					}
+					if (size === 8 + appleKey.length
+						&& readAscii(
+							await this.readMovieSpan(position + 8, appleKey.length), appleKey.length,
+						) === appleKey) {
+						primingKeys.add(String.fromCharCode(
+							index >>> 24, index >>> 16 & 255, index >>> 8 & 255, index & 255,
+						));
+					}
+					position += size;
+				}
+			} else if (child.name === 'ilst') {
+				for await (const tag of this.movieBoxes(child.contentStart, child.end)) {
+					const named = primingKeys.has(tag.name);
+					if (!named && tag.name !== '----') continue;
+					let primingTag = named;
+					let foundName = false;
+					let data: string | null | false | undefined;
+					for await (const field of this.movieBoxes(tag.contentStart, tag.end)) {
+						if (!named && field.name === 'name' && !foundName) {
+							foundName = true;
+							primingTag = field.contentSize === 4 + appleKey.length
+								&& readAscii(
+									await this.readMovieSpan(field.contentStart + 4, appleKey.length), appleKey.length,
+								) === appleKey;
+							if (!primingTag) break;
+						} else if (field.name === 'data' && data === undefined) {
+							data = await this.readPrimingData(field);
+						}
+					}
+					if (primingTag) {
+						if (data === undefined) continue;
+						if (data === false) throw new InvalidRecordingError('Cannot verify iTunSMPB timing metadata.');
+						this.metadataTags.raw ??= {};
+						this.metadataTags.raw[appleKey] ??= data;
+					}
+				}
+			}
+		}
+	}
+
+	private async readPrimingData(box: MovieBox) {
+		if (box.contentSize < 8) return null;
+		const size = Math.min(256, box.contentSize - 8);
+		const slice = await this.readMovieSpan(box.contentStart, 8 + size);
+		const type = readU32Be(slice);
+		slice.skip(4); // Locale
+		if (type !== 1 && type !== 2) return null;
+		const bytes = readBytes(slice, size);
+		const text = (type === 1 ? textDecoder : new TextDecoder('utf-16be')).decode(bytes);
+		// Playback only uses the first two whitespace-delimited words. Only keep complete words when we read a prefix.
+		return size === box.contentSize - 8 ? text : /^\s*\S+\s+\S+(?=\s)/.exec(text)?.[0] ?? false;
+	}
+
+	private createTrack(): InternalTrack {
+		return {
+			id: -1,
+			demuxer: this,
+			trackBacking: null,
+			disposition: {
+				...DEFAULT_TRACK_DISPOSITION,
+				primary: false,
+			},
+			info: null,
+			timescale: -1,
+			durationInMovieTimescale: -1,
+			durationInMediaTimescale: -1,
+			matrix: IDENTITY_MATRIX,
+			internalCodecId: null,
+			name: null,
+			languageCode: UNDETERMINED_LANGUAGE,
+			sampleTableByteOffset: -1,
+			sampleTable: null,
+			fragmentLookupTable: [],
+			fragmentPositionCache: [],
+			editListPreviousSegmentDurations: 0,
+			timestampOffset: 0,
+			encryptionInfo: null,
+			encryptionAuxInfo: null,
+			frmaCodecString: null,
+			maxBitrate: null,
+			avgBitrate: null,
+		};
+	}
+
+	private appendTrack(track: InternalTrack) {
+		if (
+			track.id !== -1
+			&& track.timescale !== -1
+			&& track.info !== null
+			&& track.sampleTableByteOffset !== -1
+		) {
+			if (track.info.type === 'video' && track.info.width !== -1) {
+				const videoTrack = track as InternalVideoTrack;
+				track.trackBacking = new IsobmffVideoTrackBacking(videoTrack);
+				this.tracks.push(track);
+				this.idToTrack.set(track.id, track);
+			} else if (track.info.type === 'audio' && track.info.numberOfChannels !== -1) {
+				const audioTrack = track as InternalAudioTrack;
+				track.trackBacking = new IsobmffAudioTrackBacking(audioTrack);
+				this.tracks.push(track);
+				this.idToTrack.set(track.id, track);
+			}
+		}
 	}
 
 	private async copyMetadataFromInitInput(initInput: Input) {
@@ -619,17 +1391,7 @@ export class IsobmffDemuxer extends Demuxer {
 			return internalTrack.sampleTable;
 		}
 
-		const sampleTable: SampleTable = {
-			sampleTimingEntries: [],
-			sampleCompositionTimeOffsets: [],
-			sampleSizes: [],
-			sampleCount: 0,
-			cumulativeSampleSizes: null,
-			keySampleIndices: null,
-			chunkOffsets: [],
-			sampleToChunk: [],
-			sortedCompositionTimeOffsets: null,
-		};
+		const sampleTable = createSampleTable();
 		internalTrack.sampleTable = sampleTable;
 
 		if (internalTrack.sampleTableByteOffset === null) {
@@ -651,6 +1413,11 @@ export class IsobmffDemuxer extends Demuxer {
 			this.currentTrack = null;
 		}
 
+		this.finishSampleTable(internalTrack, sampleTable);
+		return sampleTable;
+	}
+
+	private finishSampleTable(internalTrack: InternalTrack, sampleTable: SampleTable) {
 		const lastTimingEntry = last(sampleTable.sampleTimingEntries);
 		const lastChunkEntryIndex = binarySearchLessOrEqual(
 			sampleTable.sampleToChunk,
@@ -823,8 +1590,6 @@ export class IsobmffDemuxer extends Demuxer {
 				);
 			}
 		}
-
-		return sampleTable;
 	}
 
 	readFragment(startPos: number) {
@@ -843,7 +1608,12 @@ export class IsobmffDemuxer extends Demuxer {
 
 			let entireSlice = this.reader.requestSlice(startPos, moofBoxInfo.totalSize);
 			if (isThenable(entireSlice)) entireSlice = await entireSlice;
-			if (!entireSlice) return null; // The moof box is cut off
+			if (!entireSlice) {
+				if (this.input._formatOptions.isobmff?.requireCompleteData) {
+					throw new InvalidRecordingError('Incomplete MP4 fragment.');
+				}
+				return null;
+			}
 
 			this.traverseBox(entireSlice);
 
@@ -977,7 +1747,7 @@ export class IsobmffDemuxer extends Demuxer {
 
 	readContiguousBoxes(slice: FileSlice) {
 		if (this.boxNestingDepth === MAX_BOX_NESTING_DEPTH) {
-			throw new Error('Invalid file: boxes are nested too deeply.');
+			throw new InvalidRecordingError('Invalid file: boxes are nested too deeply.');
 		}
 
 		const startIndex = slice.filePos;
@@ -1057,7 +1827,7 @@ export class IsobmffDemuxer extends Demuxer {
 				}
 
 				if (this.movieTimescale === 0) {
-					throw new Error('Invalid mvhd box: timescale must not be 0.');
+					throw new InvalidRecordingError('Invalid mvhd box: timescale must not be 0.');
 				}
 
 				slice.skip(4 + 2 + 2 + 2 * 4); // Rate, volume, reserved
@@ -1065,62 +1835,14 @@ export class IsobmffDemuxer extends Demuxer {
 			}; break;
 
 			case 'trak': {
-				if (this.currentFragment || this.currentTrack) {
-					break; // Misplaced
+				if (this.currentFragment || this.currentTrack) break; // Misplaced
+				const track = this.currentTrack = this.createTrack();
+				try {
+					this.readContiguousBoxes(slice.slice(contentStartPos, boxInfo.contentSize));
+					this.appendTrack(track);
+				} finally {
+					this.currentTrack = null;
 				}
-
-				const track = {
-					id: -1,
-					demuxer: this,
-					trackBacking: null,
-					disposition: {
-						...DEFAULT_TRACK_DISPOSITION,
-						primary: false,
-					},
-					info: null,
-					timescale: -1,
-					durationInMovieTimescale: -1,
-					durationInMediaTimescale: -1,
-					matrix: IDENTITY_MATRIX,
-					internalCodecId: null,
-					name: null,
-					languageCode: UNDETERMINED_LANGUAGE,
-					sampleTableByteOffset: -1,
-					sampleTable: null,
-					fragmentLookupTable: [],
-					fragmentPositionCache: [],
-					editListPreviousSegmentDurations: 0,
-					timestampOffset: 0,
-					encryptionInfo: null,
-					encryptionAuxInfo: null,
-					frmaCodecString: null,
-					maxBitrate: null,
-					avgBitrate: null,
-				} satisfies InternalTrack as InternalTrack;
-				this.currentTrack = track;
-
-				this.readContiguousBoxes(slice.slice(contentStartPos, boxInfo.contentSize));
-
-				if (
-					track.id !== -1
-					&& track.timescale !== -1
-					&& track.info !== null
-					&& track.sampleTableByteOffset !== -1
-				) {
-					if (track.info.type === 'video' && track.info.width !== -1) {
-						const videoTrack = track as InternalVideoTrack;
-						track.trackBacking = new IsobmffVideoTrackBacking(videoTrack);
-						this.tracks.push(track);
-						this.idToTrack.set(track.id, track);
-					} else if (track.info.type === 'audio' && track.info.numberOfChannels !== -1) {
-						const audioTrack = track as InternalAudioTrack;
-						track.trackBacking = new IsobmffAudioTrackBacking(audioTrack);
-						this.tracks.push(track);
-						this.idToTrack.set(track.id, track);
-					}
-				}
-
-				this.currentTrack = null;
 			}; break;
 
 			case 'tkhd': {
@@ -1149,7 +1871,7 @@ export class IsobmffDemuxer extends Demuxer {
 					slice.skip(4);
 					track.durationInMovieTimescale = readU64Be(slice);
 				} else {
-					throw new Error(`Incorrect track header version ${version}.`);
+					throw new InvalidRecordingError(`Incorrect track header version ${version}.`);
 				}
 
 				slice.skip(2 * 4 + 2 + 2 + 2 + 2);
@@ -1160,47 +1882,8 @@ export class IsobmffDemuxer extends Demuxer {
 			}; break;
 
 			case 'elst': {
-				const track = this.currentTrack;
-				if (!track) {
-					break;
-				}
-
-				const version = readU8(slice);
-				slice.skip(3); // Flags
-
-				let relevantEntryFound = false;
-				let previousSegmentDurations = 0;
-
-				const entryCount = readU32Be(slice);
-				for (let i = 0; i < entryCount; i++) {
-					const segmentDuration = version === 1
-						? readU64Be(slice)
-						: readU32Be(slice);
-					const mediaTime = version === 1
-						? readI64Be(slice)
-						: readI32Be(slice);
-					const mediaRate = readFixed_16_16(slice);
-
-					if (relevantEntryFound) {
-						Logging._warn(
-							'Unsupported edit list: multiple edits are not currently supported. Only using first edit.',
-						);
-						break;
-					}
-
-					if (mediaTime === -1) {
-						previousSegmentDurations += segmentDuration;
-						continue;
-					}
-
-					if (mediaRate !== 1) {
-						Logging._warn('Unsupported edit list entry: media rate must be 1.');
-						break;
-					}
-
-					track.editListPreviousSegmentDurations = previousSegmentDurations;
-					track.timestampOffset = mediaTime;
-					relevantEntryFound = true;
+				if (this.currentTrack) {
+					this.runMovieInSlice(readEditList(this.currentTrack, contentStartPos, boxEndPos), slice);
 				}
 			}; break;
 
@@ -1229,7 +1912,7 @@ export class IsobmffDemuxer extends Demuxer {
 				}
 
 				if (track.timescale === 0) {
-					throw new Error('Invalid mdhd box: timescale must not be 0.');
+					throw new InvalidRecordingError('Invalid mdhd box: timescale must not be 0.');
 				}
 
 				let language = readU16Be(slice);
@@ -1304,276 +1987,7 @@ export class IsobmffDemuxer extends Demuxer {
 			}; break;
 
 			case 'stsd': {
-				const track = this.currentTrack;
-				if (!track) {
-					break;
-				}
-
-				if (track.info === null || track.sampleTable) {
-					break;
-				}
-
-				const stsdVersion = readU8(slice);
-				slice.skip(3); // Flags
-
-				const entries = readU32Be(slice);
-
-				for (let i = 0; i < entries; i++) {
-					const sampleBoxStartPos = slice.filePos;
-					const sampleBoxInfo = readBoxHeader(slice);
-					if (!sampleBoxInfo) {
-						break;
-					}
-
-					track.internalCodecId = sampleBoxInfo.name;
-					const lowercaseBoxName = sampleBoxInfo.name.toLowerCase();
-
-					if (track.info.type === 'video') {
-						slice.skip(6 * 1 + 2 + 2 + 2 + 3 * 4);
-
-						track.info.width = readU16Be(slice);
-						track.info.height = readU16Be(slice);
-						track.info.squarePixelWidth = track.info.width;
-						track.info.squarePixelHeight = track.info.height;
-
-						slice.skip(4 + 4 + 4 + 2 + 32 + 2 + 2);
-
-						track.frmaCodecString = null;
-						this.readContiguousBoxes(
-							slice.slice(
-								slice.filePos,
-								(sampleBoxStartPos + sampleBoxInfo.totalSize) - slice.filePos,
-							),
-						);
-
-						const codecName = lowercaseBoxName === 'encv'
-							? track.frmaCodecString
-							: lowercaseBoxName;
-						track.frmaCodecString = null;
-
-						if (
-							codecName === 'avc1' // AVC, parameter sets only in avcC
-							|| codecName === 'avc3' // AVC, parameter sets in avcC and possibly in-band too
-							|| codecName === 'aivx' // XAVC Intra with parameter sets in-band
-							|| codecName === 'xalg' // XAVC Long GOP
-							|| codecName === 'avlg' // Panasonic AVC-LongG
-						) {
-							track.info.codec = 'avc';
-							track.info.avcType = codecName === 'avc3' || codecName === 'aivx'
-								? 3
-								: 1;
-						} else if (codecName === 'hvc1' || codecName === 'hev1') {
-							track.info.codec = 'hevc';
-							track.info.hevcType = codecName;
-						} else if (codecName === 'vp08') {
-							track.info.codec = 'vp8';
-						} else if (codecName === 'vp09') {
-							track.info.codec = 'vp9';
-						} else if (codecName === 'av01') {
-							track.info.codec = 'av1';
-						} else if ((PRORES_FOURCCS as readonly string[]).includes(lowercaseBoxName)) {
-							track.info.codec = 'prores';
-							track.info.proresFormat = lowercaseBoxName as ProresFourCc;
-						} else if (codecName === null) {
-							Logging._warn(`Unknown encrypted video codec due to missing frma box.`);
-						} else {
-							Logging._warn(`Unsupported video codec (sample entry type '${sampleBoxInfo.name}').`);
-						}
-					} else {
-						slice.skip(6 * 1 + 2);
-
-						const version = readU16Be(slice);
-						slice.skip(3 * 2);
-
-						let channelCount = readU16Be(slice);
-						let sampleSize = readU16Be(slice);
-
-						slice.skip(2 * 2);
-
-						// Can't use fixed16_16 as that's signed
-						let sampleRate = readU32Be(slice) / 0x10000;
-						let lpcmFlags: number | null = null;
-
-						if (stsdVersion === 0 && version > 0) {
-							// Additional QuickTime fields
-							if (version === 1) {
-								slice.skip(4);
-								sampleSize = 8 * readU32Be(slice);
-								slice.skip(2 * 4);
-							} else if (version === 2) {
-								slice.skip(4);
-								sampleRate = readF64Be(slice);
-								channelCount = readU32Be(slice);
-								slice.skip(4); // Always 0x7f000000
-
-								sampleSize = readU32Be(slice);
-
-								lpcmFlags = readU32Be(slice);
-
-								slice.skip(2 * 4);
-							}
-						}
-
-						track.info.numberOfChannels = channelCount;
-						// A sample rate that doesn't fit is written as 0, making the media timescale our best guess
-						track.info.sampleRate = sampleRate || track.timescale;
-
-						track.frmaCodecString = null;
-						this.readContiguousBoxes(
-							slice.slice(
-								slice.filePos,
-								(sampleBoxStartPos + sampleBoxInfo.totalSize) - slice.filePos,
-							),
-						);
-
-						const codecName = lowercaseBoxName === 'enca'
-							? track.frmaCodecString
-							: lowercaseBoxName;
-						track.frmaCodecString = null;
-
-						// developer.apple.com/documentation/quicktime-file-format/sound_sample_descriptions/
-						if (codecName === 'mp4a') {
-							// The codec is set by the esds box
-						} else if (codecName === '.mp3') {
-							track.info.codec = 'mp3';
-						} else if (codecName === 'opus') {
-							track.info.codec = 'opus';
-							track.info.sampleRate = OPUS_SAMPLE_RATE; // Always the same
-						} else if (codecName === 'flac') {
-							track.info.codec = 'flac';
-						} else if (codecName === 'ulaw') {
-							track.info.codec = 'ulaw';
-						} else if (codecName === 'alaw') {
-							track.info.codec = 'alaw';
-						} else if (codecName === 'ac-3') {
-							track.info.codec = 'ac3';
-						} else if (codecName === 'ec-3') {
-							track.info.codec = 'eac3';
-						} else if ((DTS_FOURCCS as readonly string[]).includes(codecName!)) {
-							track.info.codec = 'dts';
-							track.info.dtsFormat = codecName as DtsFourCc;
-						} else if (codecName === 'mlpa') {
-							track.info.codec = 'truehd';
-						} else if (codecName === 'twos') {
-							if (sampleSize === 8) {
-								track.info.codec = 'pcm-s8';
-							} else if (sampleSize === 16) {
-								track.info.codec = track.info.pcmLittleEndian ? 'pcm-s16' : 'pcm-s16be';
-							} else {
-								Logging._warn(`Unsupported sample size ${sampleSize} for codec 'twos'.`);
-								track.info.codec = null;
-							}
-						} else if (codecName === 'sowt') {
-							if (sampleSize === 8) {
-								track.info.codec = 'pcm-s8';
-							} else if (sampleSize === 16) {
-								track.info.codec = 'pcm-s16';
-							} else {
-								Logging._warn(`Unsupported sample size ${sampleSize} for codec 'sowt'.`);
-								track.info.codec = null;
-							}
-						} else if (codecName === 'raw ') {
-							track.info.codec = 'pcm-u8';
-						} else if (codecName === 'in24') {
-							track.info.codec = track.info.pcmLittleEndian ? 'pcm-s24' : 'pcm-s24be';
-						} else if (codecName === 'in32') {
-							track.info.codec = track.info.pcmLittleEndian ? 'pcm-s32' : 'pcm-s32be';
-						} else if (codecName === 'fl32') {
-							track.info.codec = track.info.pcmLittleEndian ? 'pcm-f32' : 'pcm-f32be';
-						} else if (codecName === 'fl64') {
-							track.info.codec = track.info.pcmLittleEndian ? 'pcm-f64' : 'pcm-f64be';
-						} else if (codecName === 'ipcm') {
-							const pcmSampleSize = track.info.pcmSampleSize;
-
-							if (track.info.pcmLittleEndian) {
-								if (pcmSampleSize === 16) {
-									track.info.codec = 'pcm-s16';
-								} else if (pcmSampleSize === 24) {
-									track.info.codec = 'pcm-s24';
-								} else if (pcmSampleSize === 32) {
-									track.info.codec = 'pcm-s32';
-								} else {
-									Logging._warn(`Invalid ipcm sample size ${pcmSampleSize}.`);
-									track.info.codec = null;
-								}
-							} else {
-								if (pcmSampleSize === 16) {
-									track.info.codec = 'pcm-s16be';
-								} else if (pcmSampleSize === 24) {
-									track.info.codec = 'pcm-s24be';
-								} else if (pcmSampleSize === 32) {
-									track.info.codec = 'pcm-s32be';
-								} else {
-									Logging._warn(`Invalid ipcm sample size ${pcmSampleSize}.`);
-									track.info.codec = null;
-								}
-							}
-						} else if (codecName === 'fpcm') {
-							const pcmSampleSize = track.info.pcmSampleSize;
-
-							if (track.info.pcmLittleEndian) {
-								if (pcmSampleSize === 32) {
-									track.info.codec = 'pcm-f32';
-								} else if (pcmSampleSize === 64) {
-									track.info.codec = 'pcm-f64';
-								} else {
-									Logging._warn(`Invalid fpcm sample size ${pcmSampleSize}.`);
-									track.info.codec = null;
-								}
-							} else {
-								if (pcmSampleSize === 32) {
-									track.info.codec = 'pcm-f32be';
-								} else if (pcmSampleSize === 64) {
-									track.info.codec = 'pcm-f64be';
-								} else {
-									Logging._warn(`Invalid fpcm sample size ${pcmSampleSize}.`);
-									track.info.codec = null;
-								}
-							}
-						} else if (codecName === 'lpcm' && lpcmFlags !== null) {
-							const bytesPerSample = (sampleSize + 7) >> 3;
-							const isFloat = Boolean(lpcmFlags & 1);
-							const isBigEndian = Boolean(lpcmFlags & 2);
-							const sFlags = lpcmFlags & 4 ? -1 : 0; // I guess it means "signed flags" or something?
-
-							if (sampleSize > 0 && sampleSize <= 64) {
-								if (isFloat) {
-									if (sampleSize === 32) {
-										track.info.codec = isBigEndian ? 'pcm-f32be' : 'pcm-f32';
-									} else if (sampleSize === 64) {
-										track.info.codec = isBigEndian ? 'pcm-f64be' : 'pcm-f64';
-									}
-								} else {
-									if (sFlags & (1 << (bytesPerSample - 1))) {
-										if (bytesPerSample === 1) {
-											track.info.codec = 'pcm-s8';
-										} else if (bytesPerSample === 2) {
-											track.info.codec = isBigEndian ? 'pcm-s16be' : 'pcm-s16';
-										} else if (bytesPerSample === 3) {
-											track.info.codec = isBigEndian ? 'pcm-s24be' : 'pcm-s24';
-										} else if (bytesPerSample === 4) {
-											track.info.codec = isBigEndian ? 'pcm-s32be' : 'pcm-s32';
-										}
-									} else {
-										if (bytesPerSample === 1) {
-											track.info.codec = 'pcm-u8';
-										}
-									}
-								}
-							}
-
-							if (track.info.codec === null) {
-								Logging._warn('Unsupported PCM format.');
-							}
-						} else if (codecName === null) {
-							Logging._warn(`Unknown encrypted audio codec due to missing frma box.`);
-						} else {
-							Logging._warn(`Unsupported audio codec (sample entry type '${sampleBoxInfo.name}').`);
-						}
-					}
-
-					slice.filePos = sampleBoxStartPos + sampleBoxInfo.totalSize;
-				}
+				this.runMovieInSlice(this.readSampleDescriptions(contentStartPos, boxEndPos), slice);
 			}; break;
 
 			case 'frma': {
@@ -1637,13 +2051,13 @@ export class IsobmffDemuxer extends Demuxer {
 				track.encryptionInfo.defaultKid = bytesToHexString(readBytes(slice, 16));
 
 				if (track.encryptionInfo.defaultPerSampleIvSize > 16) {
-					throw new Error('Invalid tenc box: IV size must not exceed 16 bytes.');
+					throw new InvalidRecordingError('Invalid tenc box: IV size must not exceed 16 bytes.');
 				}
 
 				if (track.encryptionInfo.defaultIsProtected && track.encryptionInfo.defaultPerSampleIvSize === 0) {
 					const constantIvSize = readU8(slice);
 					if (constantIvSize > 16) {
-						throw new Error('Invalid tenc box: IV size must not exceed 16 bytes.');
+						throw new InvalidRecordingError('Invalid tenc box: IV size must not exceed 16 bytes.');
 					}
 
 					const constantIv = new Uint8Array(16);
@@ -2105,251 +2519,17 @@ export class IsobmffDemuxer extends Demuxer {
 				track.info.numberOfChannels = numberOfChannels;
 			}; break;
 
-			case 'stts': {
-				const track = this.currentTrack;
-				if (!track) {
-					break;
-				}
-
-				if (!track.sampleTable) {
-					break;
-				}
-
-				slice.skip(4); // Version + flags
-
-				const entryCount = readU32Be(slice);
-
-				let currentIndex = 0;
-				let currentTimestamp = 0;
-
-				for (let i = 0; i < entryCount; i++) {
-					const sampleCount = readU32Be(slice);
-					const sampleDelta = readU32Be(slice);
-
-					track.sampleTable.sampleTimingEntries.push({
-						startIndex: currentIndex,
-						startDecodeTimestamp: currentTimestamp,
-						count: sampleCount,
-						delta: sampleDelta,
-					});
-
-					currentIndex += sampleCount;
-					currentTimestamp += sampleCount * sampleDelta;
-				}
-			}; break;
-
-			case 'ctts': {
-				const track = this.currentTrack;
-				if (!track) {
-					break;
-				}
-
-				if (!track.sampleTable) {
-					break;
-				}
-
-				slice.skip(1 + 3); // Version + flags
-
-				const entryCount = readU32Be(slice);
-
-				let sampleIndex = 0;
-				for (let i = 0; i < entryCount; i++) {
-					const sampleCount = readU32Be(slice);
-					const sampleOffset = readI32Be(slice);
-
-					track.sampleTable.sampleCompositionTimeOffsets.push({
-						startIndex: sampleIndex,
-						count: sampleCount,
-						offset: sampleOffset,
-						startTimestamp: -1,
-						lastTimestamp: -1,
-						maxLastTimestamp: -1,
-					});
-
-					sampleIndex += sampleCount;
-				}
-			}; break;
-
-			case 'stsz': {
-				const track = this.currentTrack;
-				if (!track) {
-					break;
-				}
-
-				if (!track.sampleTable) {
-					break;
-				}
-
-				slice.skip(4); // Version + flags
-
-				const sampleSize = readU32Be(slice);
-				const sampleCount = readU32Be(slice);
-
-				if (sampleSize === 0) {
-					for (let i = 0; i < sampleCount; i++) {
-						const sampleSize = readU32Be(slice);
-						track.sampleTable.sampleSizes.push(sampleSize);
-					}
-				} else {
-					track.sampleTable.sampleSizes.push(sampleSize);
-				}
-
-				track.sampleTable.sampleCount = sampleCount;
-			}; break;
-
-			case 'stz2': {
-				const track = this.currentTrack;
-				if (!track) {
-					break;
-				}
-
-				if (!track.sampleTable) {
-					break;
-				}
-
-				slice.skip(4); // Version + flags
-				slice.skip(3); // Reserved
-
-				const fieldSize = readU8(slice); // in bits
-				const sampleCount = readU32Be(slice);
-
-				if (fieldSize !== 4 && fieldSize !== 8 && fieldSize !== 16) {
-					throw new Error(`Invalid stz2 box: unsupported field size ${fieldSize}.`);
-				}
-
-				const bytes = readBytes(slice, Math.ceil(sampleCount * fieldSize / 8));
-				const bitstream = new Bitstream(bytes);
-
-				for (let i = 0; i < sampleCount; i++) {
-					const sampleSize = bitstream.readBits(fieldSize);
-					track.sampleTable.sampleSizes.push(sampleSize);
-				}
-
-				track.sampleTable.sampleCount = sampleCount;
-			}; break;
-
-			case 'stss': {
-				const track = this.currentTrack;
-				if (!track) {
-					break;
-				}
-
-				if (!track.sampleTable) {
-					break;
-				}
-
-				slice.skip(4); // Version + flags
-
-				track.sampleTable.keySampleIndices = [];
-
-				const entryCount = readU32Be(slice);
-				for (let i = 0; i < entryCount; i++) {
-					const sampleIndex = readU32Be(slice) - 1; // Convert to 0-indexed
-					track.sampleTable.keySampleIndices.push(sampleIndex);
-				}
-
-				// We binary search this list, so it must be sorted
-				track.sampleTable.keySampleIndices.sort((a, b) => a - b);
-
-				if (track.sampleTable.keySampleIndices[0] !== 0) {
-					// Some files don't mark the first sample a key sample, which is basically almost always incorrect.
-					// Here, we correct for that mistake:
-					track.sampleTable.keySampleIndices.unshift(0);
-				}
-			}; break;
-
-			case 'stsc': {
-				const track = this.currentTrack;
-				if (!track) {
-					break;
-				}
-
-				if (!track.sampleTable) {
-					break;
-				}
-
-				slice.skip(4);
-
-				const entryCount = readU32Be(slice);
-				let skippedEntryCount = 0;
-
-				for (let i = 0; i < entryCount; i++) {
-					const startChunkIndex = readU32Be(slice) - 1; // Convert to 0-indexed
-					const samplesPerChunk = readU32Be(slice);
-					const sampleDescriptionIndex = readU32Be(slice);
-
-					const lastEntry = last(track.sampleTable.sampleToChunk);
-					if (lastEntry && startChunkIndex <= lastEntry.startChunkIndex) {
-						// Keeping it would mess up the sample-to-chunk mapping and make chunk iteration blow up
-						skippedEntryCount++;
-						continue;
-					}
-
-					track.sampleTable.sampleToChunk.push({
-						startSampleIndex: -1,
-						startChunkIndex,
-						samplesPerChunk,
-						sampleDescriptionIndex,
-					});
-				}
-
-				if (skippedEntryCount > 0) {
-					Logging._warn(
-						`Skipped ${skippedEntryCount} invalid stsc entries whose chunk indices weren't strictly`
-						+ ' increasing.',
-					);
-				}
-
-				let startSampleIndex = 0;
-				for (let i = 0; i < track.sampleTable.sampleToChunk.length; i++) {
-					track.sampleTable.sampleToChunk[i]!.startSampleIndex = startSampleIndex;
-
-					if (i < track.sampleTable.sampleToChunk.length - 1) {
-						const nextChunk = track.sampleTable.sampleToChunk[i + 1]!;
-						const chunkCount = nextChunk.startChunkIndex
-							- track.sampleTable.sampleToChunk[i]!.startChunkIndex;
-						startSampleIndex += chunkCount * track.sampleTable.sampleToChunk[i]!.samplesPerChunk;
-					}
-				}
-			}; break;
-
-			case 'stco': {
-				const track = this.currentTrack;
-				if (!track) {
-					break;
-				}
-
-				if (!track.sampleTable) {
-					break;
-				}
-
-				slice.skip(4); // Version + flags
-
-				const entryCount = readU32Be(slice);
-
-				for (let i = 0; i < entryCount; i++) {
-					const chunkOffset = readU32Be(slice);
-					track.sampleTable.chunkOffsets.push(chunkOffset);
-				}
-			}; break;
-
+			case 'stts':
+			case 'ctts':
+			case 'stsz':
+			case 'stz2':
+			case 'stss':
+			case 'stsc':
+			case 'stco':
 			case 'co64': {
-				const track = this.currentTrack;
-				if (!track) {
-					break;
-				}
-
-				if (!track.sampleTable) {
-					break;
-				}
-
-				slice.skip(4); // Version + flags
-
-				const entryCount = readU32Be(slice);
-
-				for (let i = 0; i < entryCount; i++) {
-					const chunkOffset = readU64Be(slice);
-					track.sampleTable.chunkOffsets.push(chunkOffset);
+				const table = this.currentTrack?.sampleTable;
+				if (table) {
+					this.runMovieInSlice(readSampleTableBox(table, boxInfo.name, contentStartPos, boxEndPos), slice);
 				}
 			}; break;
 
@@ -2386,49 +2566,7 @@ export class IsobmffDemuxer extends Demuxer {
 			}; break;
 
 			case 'tfra': {
-				const version = readU8(slice);
-				slice.skip(3); // Flags
-
-				const trackId = readU32Be(slice);
-				const track = this.idToTrack.get(trackId);
-				if (!track) {
-					break;
-				}
-
-				const word = readU32Be(slice);
-
-				const lengthSizeOfTrafNum = (word & 0b110000) >> 4;
-				const lengthSizeOfTrunNum = (word & 0b001100) >> 2;
-				const lengthSizeOfSampleNum = word & 0b000011;
-
-				const functions = [readU8, readU16Be, readU24Be, readU32Be];
-
-				const readTrafNum = functions[lengthSizeOfTrafNum]!;
-				const readTrunNum = functions[lengthSizeOfTrunNum]!;
-				const readSampleNum = functions[lengthSizeOfSampleNum]!;
-
-				const numberOfEntries = readU32Be(slice);
-				for (let i = 0; i < numberOfEntries; i++) {
-					const time = version === 1 ? readU64Be(slice) : readU32Be(slice);
-					const moofOffset = version === 1 ? readU64Be(slice) : readU32Be(slice);
-
-					readTrafNum(slice); // Not used
-					const trunNumber = readTrunNum(slice);
-					const sampleNumber = readSampleNum(slice);
-
-					if (trunNumber >= 1 && sampleNumber >= 1) {
-						track.fragmentLookupTable.push({
-							timestamp: time,
-							moofOffset,
-							trunNumber,
-							sampleNumber,
-						});
-					} else {
-						// Invalid
-					}
-				}
-
-				// The table gets sorted and deduplicated once all metadata has been read
+				this.runMovieInSlice(this.readTrackFragmentIndex(contentStartPos, boxEndPos), slice);
 			}; break;
 
 			case 'moof': {
@@ -2658,13 +2796,15 @@ export class IsobmffDemuxer extends Demuxer {
 						|| (!sampleFlagsPresent && defaultSampleFlags === null)
 					)
 				) {
-					throw new Error('Invalid trun box: sample values are missing and there are no defaults.');
+					throw new InvalidRecordingError(
+						'Invalid trun box: sample values are missing and there are no defaults.',
+					);
 				}
 
 				this.currentFragment.sampleCount += sampleCount;
 				if (this.currentFragment.sampleCount > 2 ** 20) {
 					// Safety measure
-					throw new Error('Too many (> 2^20) samples in fragment.');
+					throw new InvalidRecordingError('Too many (> 2^20) samples in fragment.');
 				}
 
 				let dataOffset: number | null = null;
@@ -2846,7 +2986,7 @@ export class IsobmffDemuxer extends Demuxer {
 				const sampleCount = readU32Be(slice);
 				const ivSize = track.encryptionInfo.defaultPerSampleIvSize;
 				if (ivSize === null) {
-					throw new Error('Invalid file: encrypted track is missing its tenc box.');
+					throw new InvalidRecordingError('Invalid file: encrypted track is missing its tenc box.');
 				}
 
 				for (let i = 0; i < Math.min(sampleCount, trackData.samples.length); i++) {
@@ -2859,7 +2999,7 @@ export class IsobmffDemuxer extends Demuxer {
 					} else if (track.encryptionInfo.defaultConstantIv) {
 						iv.set(track.encryptionInfo.defaultConstantIv, 0);
 					} else {
-						throw new Error('Invalid file: encrypted sample has no IV.');
+						throw new InvalidRecordingError('Invalid file: encrypted sample has no IV.');
 					}
 
 					let subsamples: SampleEncryptionInfo['subsamples'] = null;
@@ -3011,7 +3151,7 @@ export class IsobmffDemuxer extends Demuxer {
 				for (let i = 0; i < entryCount; i++) {
 					const keySize = readU32Be(slice);
 					if (keySize < 8) {
-						throw new Error('Invalid keys box: key size must be at least 8.');
+						throw new InvalidRecordingError('Invalid keys box: key size must be at least 8.');
 					}
 
 					slice.skip(4); // Key namespace
@@ -3054,7 +3194,7 @@ export class IsobmffDemuxer extends Demuxer {
 						for (const { boxInfo: childBoxInfo, slice: childSlice } of childIterator) {
 							if (childBoxInfo.name === 'name' && name === null) {
 								if (childBoxInfo.contentSize < 4) {
-									throw new Error('Invalid \'name\' box: too small.');
+									throw new InvalidRecordingError('Invalid \'name\' box: too small.');
 								}
 
 								childSlice.skip(4); // Version + flags
@@ -3651,7 +3791,7 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 
 		const fileSize = this.internalTrack.demuxer.reader.fileSize;
 		if (fileSize !== null && sampleInfo.sampleOffset + sampleInfo.sampleSize > fileSize) {
-			return null; // Data is definitely outside
+			return this.missingSample();
 		}
 
 		let data: Uint8Array;
@@ -3664,7 +3804,7 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 			);
 			if (isThenable(slice)) slice = await slice;
 			if (!slice) {
-				return null; // Data is outside
+				return this.missingSample();
 			}
 
 			data = readBytes(slice, sampleInfo.sampleSize);
@@ -3740,7 +3880,7 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 			);
 			if (isThenable(slice)) slice = await slice;
 			if (!slice) {
-				return null; // Data is outside
+				return this.missingSample();
 			}
 
 			data = readBytes(slice, fragmentSample.byteSize);
@@ -3778,9 +3918,18 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 		return packet;
 	}
 
+	private missingSample() {
+		if (this.internalTrack.demuxer.input._formatOptions.isobmff?.requireCompleteData) {
+			throw new InvalidRecordingError('Incomplete MP4 sample.');
+		}
+		return null;
+	}
+
 	private isFragmentSampleInFile(sample: FragmentTrackSample) {
 		const fileSize = this.internalTrack.demuxer.reader.fileSize;
-		return fileSize === null || sample.byteOffset + sample.byteSize <= fileSize;
+		if (fileSize === null || sample.byteOffset + sample.byteSize <= fileSize) return true;
+		this.missingSample();
+		return false;
 	}
 
 	/** Looks for a packet in the fragments while trying to load as few fragments as possible to retrieve it. */
@@ -3848,7 +3997,7 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 			let currentFragment: Fragment | null = null;
 
 			if (!startFragment) {
-				currentPos = lookupEntryPosition ?? 0;
+				currentPos = lookupEntryPosition ?? demuxer.fragmentScanStart;
 			} else {
 				if (lookupEntryPosition === null || startFragment.moofOffset >= lookupEntryPosition) {
 					currentPos = startFragment.moofOffset + startFragment.moofSize;
@@ -3883,11 +4032,22 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 				// Load the header
 				let slice = demuxer.reader.requestSliceRange(currentPos, MIN_BOX_HEADER_SIZE, MAX_BOX_HEADER_SIZE);
 				if (isThenable(slice)) slice = await slice;
-				if (!slice) break;
+				// EOF between boxes is valid. A malformed following box cannot end an otherwise successful scan.
+				const strict = demuxer.input._formatOptions.isobmff?.requireCompleteData;
+				if (!slice) {
+					if (strict && currentPos < (demuxer.reader.fileSize ?? 0)) {
+						throw new InvalidRecordingError('Incomplete MP4 fragment.');
+					}
+					break;
+				}
 
 				const boxStartPos = currentPos;
+				// A terminal mdat with size zero extends to EOF.
+				const openData = slice.view.getUint32(slice.bufferPos) === 0
+					&& slice.view.getUint32(slice.bufferPos + 4) === 0x6d646174;
 				const boxInfo = readBoxHeader(slice);
 				if (!boxInfo) {
+					if (strict && !openData) throw new InvalidRecordingError('Incomplete MP4 fragment.');
 					break;
 				}
 
@@ -4514,7 +4674,7 @@ const resolveEncryptionAuxInfo = async (
 	}
 
 	if (aux.offset === null || aux.sampleCount === 0) {
-		throw new Error('Incomplete saiz/saio info; cannot resolve encryption data.');
+		throw new InvalidRecordingError('Incomplete saiz/saio info; cannot resolve encryption data.');
 	}
 
 	let totalSize = 0;
@@ -4535,7 +4695,7 @@ const resolveEncryptionAuxInfo = async (
 
 	const ivSize = encryptionInfo.defaultPerSampleIvSize;
 	if (ivSize === null) {
-		throw new Error('Invalid file: encrypted track is missing its tenc box.');
+		throw new InvalidRecordingError('Invalid file: encrypted track is missing its tenc box.');
 	}
 
 	// Each aux entry has the same byte layout as a senc entry: IV (of size ivSize, or the constant IV from tenc
@@ -4553,7 +4713,7 @@ const resolveEncryptionAuxInfo = async (
 		} else if (encryptionInfo.defaultConstantIv) {
 			iv.set(encryptionInfo.defaultConstantIv, 0);
 		} else {
-			throw new Error('Invalid file: encrypted sample has no IV.');
+			throw new InvalidRecordingError('Invalid file: encrypted sample has no IV.');
 		}
 
 		let subsamples: { clearLen: number; protectedLen: number }[] | null = null;
@@ -4594,7 +4754,7 @@ const decryptSample = async (
 	assert(track.encryptionInfo);
 	const encryptionInfo = track.encryptionInfo;
 	if (encryptionInfo.defaultKid === null) {
-		throw new Error('Invalid file: encrypted track is missing its tenc box.');
+		throw new InvalidRecordingError('Invalid file: encrypted track is missing its tenc box.');
 	}
 
 	const keyId = encryptionInfo.defaultKid;
@@ -4803,7 +4963,7 @@ const collectCryptRanges = (
 	let cursor = 0;
 	for (const subsample of subsamples) {
 		if (cursor + subsample.clearLen + subsample.protectedLen > dataLength) {
-			throw new Error('Invalid encryption info: subsamples exceed the sample size.');
+			throw new InvalidRecordingError('Invalid encryption info: subsamples exceed the sample size.');
 		}
 
 		cursor += subsample.clearLen;

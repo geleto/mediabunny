@@ -7,7 +7,7 @@
  */
 
 import { RichImageData } from '../metadata';
-import { TextDecoder, textDecoder } from '../misc';
+import { InvalidRecordingError, TextDecoder, textDecoder } from '../misc';
 import { FileSlice, readAscii, readBytes, readI32Be, readU16Be, readU32Be, readU64Be, readU8 } from '../reader';
 
 export const MIN_BOX_HEADER_SIZE = 8;
@@ -20,7 +20,9 @@ export const readBoxHeader = (slice: FileSlice) => {
 
 	const hasLargeSize = totalSize === 1;
 	if (hasLargeSize) {
+		if (slice.remainingLength < 8) return null;
 		totalSize = readU64Be(slice);
+		if (!Number.isSafeInteger(totalSize)) return null;
 		headerSize = 16;
 	}
 
@@ -59,7 +61,7 @@ export const readIsomVariableInteger = (slice: FileSlice) => {
 export const readEsDescriptor = (slice: FileSlice) => {
 	const tag = readU8(slice);
 	if (tag !== 0x03) {
-		throw new Error('Invalid esds: expected ES_Descriptor.');
+		throw new InvalidRecordingError('Invalid esds: expected ES_Descriptor.');
 	}
 
 	readIsomVariableInteger(slice); // Length
@@ -84,7 +86,7 @@ export const readEsDescriptor = (slice: FileSlice) => {
 
 	const decoderConfigTag = readU8(slice);
 	if (decoderConfigTag !== 0x04) {
-		throw new Error('Invalid esds: expected DecoderConfigDescriptor.');
+		throw new InvalidRecordingError('Invalid esds: expected DecoderConfigDescriptor.');
 	}
 
 	const decoderConfigDescriptorLength = readIsomVariableInteger(slice); // Length
@@ -101,7 +103,7 @@ export const readEsDescriptor = (slice: FileSlice) => {
 
 		const decoderSpecificInfoTag = readU8(slice);
 		if (decoderSpecificInfoTag !== 0x05) {
-			throw new Error('Invalid esds: expected DecoderSpecificInfo.');
+			throw new InvalidRecordingError('Invalid esds: expected DecoderSpecificInfo.');
 		}
 
 		const decoderSpecificInfoLength = readIsomVariableInteger(slice);
