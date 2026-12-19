@@ -1,4 +1,34 @@
-# Mediabunny - JavaScript media toolkit
+# mediabunny-casai
+
+Casai’s fork of [Mediabunny 1.66.8](https://github.com/Vanilagy/mediabunny/releases/tag/v1.66.8) lives on the `casai` branch. It adds streaming and timing fixes for browser recordings and opt-in checks for incomplete files. See [NOTICE](./NOTICE) for the exact upstream revision.
+
+## Audio fixes in this fork
+
+| Casai reproduction | What changed | Issue or related discussion |
+| --- | --- | --- |
+| [01 Live WebM](https://github.com/geleto/casai/blob/main/docs/mediabunny/01-chrome-webm/README.md) | `getFirstPacket()` returns the first complete Opus packet while Chrome is still recording a single audio track. | [Mediabunny #736](https://github.com/Vanilagy/mediabunny/issues/736) |
+| [02 PCM and AAC pauses](https://github.com/geleto/casai/blob/main/docs/mediabunny/02-audio-pause/README.md) | `AudioSampleSink.samples()` preserves pauses between packets, including the 100 ms gap in the PCM example. | [Timestamp rounding in #105](https://github.com/Vanilagy/mediabunny/issues/105#issuecomment-3270622068) |
+| [Chrome AAC](https://github.com/geleto/casai/blob/main/docs/chromium/01-aac-timestamps/README.md) | The sink uses packet timestamps to restore a gap that Chrome’s `AudioDecoder` removes. | [Chromium #598288626](https://issues.chromium.org/issues/598288626) |
+| [03 WebM start delay](https://github.com/geleto/casai/blob/main/docs/mediabunny/03-webm-codec-delay/README.md) | Copying Opus preserves the exact 6.5 ms `CodecDelay`, so FFmpeg keeps the first 24 samples. | — |
+| [04 MP4 over HTTP](https://github.com/geleto/casai/blob/main/docs/mediabunny/04-mp4-http/README.md) | `UrlSource` can start reading fragmented MP4 without downloading the whole file when a server ignores range requests and sends `Content-Length`. | [Sequential reads in #457](https://github.com/Vanilagy/mediabunny/issues/457#issuecomment-5204396712) |
+| [05 MP4 cover art](https://github.com/geleto/casai/blob/main/docs/mediabunny/05-mp4-header/README.md) | The reader finds the first audio packet even when the MP4 header exceeds the stream cache. | — |
+| [06 Ogg Opus ending](https://github.com/geleto/casai/blob/main/docs/mediabunny/06-ogg-opus-end/README.md) | Decoding stops at the final granule position, removing 648 frames of padding from the one-second example. | [PR #535](https://github.com/Vanilagy/mediabunny/pull/535) (closed without merging) |
+| [07 WebM end padding](https://github.com/geleto/casai/blob/main/docs/mediabunny/07-webm-discard-padding/README.md) | Copying Opus preserves the original `DiscardPadding`, so the copy ends at the same sample as the source. | [End trimming in #447](https://github.com/Vanilagy/mediabunny/issues/447#issuecomment-6473974590) and [#676](https://github.com/Vanilagy/mediabunny/issues/676#issuecomment-7134447818) |
+| [08 MP3 end padding](https://github.com/geleto/casai/blob/main/docs/mediabunny/08-mp3-padding/README.md) | Decoding honors LAME end padding when the Xing frame count matches the file. The encoded packet duration stays unchanged. | [Mediabunny #463](https://github.com/Vanilagy/mediabunny/issues/463) |
+
+### Recording integrity
+
+- [Forced audio copies](https://github.com/geleto/casai/blob/main/docs/phase6-implementation.md#mediabunny-fork-integrity-and-timing) fail if timestamps would cause packet loss. See the [packet dropping discussion in #526](https://github.com/Vanilagy/mediabunny/issues/526#issuecomment-5801545040).
+- [Strict reads](https://github.com/geleto/casai/blob/main/docs/phase6-implementation.md#recording-integrity-and-build-review) with `requireCompleteData` reject truncated MP4, WebM and WAV data, invalid Ogg pages and damaged FLAC frames.
+- [09 Chained Ogg](https://github.com/geleto/casai/blob/main/docs/mediabunny/09-ogg-chain/README.md) can be rejected with `ogg.requireSingleLink` to prevent silently reading only the first recording.
+
+## Building and testing the fork
+
+Run `npm ci`, then `npm run build:core`. For local development, run `npm link --workspaces=false` here and `npm link --no-save mediabunny-casai` in Casai. Rebuild Casai after changing the fork. Casai bundles the TypeScript sources directly.
+
+Run `npx vitest run --project node node/recordings.test.ts` for the recorder regressions. Before release, rebuild the core and inspect `npm pack --workspaces=false --dry-run`. Only the root package is intended for publication as `mediabunny-casai`. The extension packages and the documentation below belong to upstream Mediabunny.
+
+## Mediabunny - JavaScript media toolkit
 
 [![](https://img.shields.io/npm/v/mediabunny)](https://www.npmjs.com/package/mediabunny)
 [![](https://img.shields.io/bundlephobia/minzip/mediabunny)](https://bundlephobia.com/package/mediabunny)

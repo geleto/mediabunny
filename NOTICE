@@ -1,0 +1,9 @@
+Mediabunny 1.66.8, Copyright (c) 2026-present, Vanilagy and contributors.
+https://github.com/Vanilagy/mediabunny/tree/4a470008c6ec73c0ae614d7446e84374f78770ac
+
+The mediabunny-casai fork changes the container readers, WebM writer,
+packet and sample timing, progressive input and recording validation.
+The modified source in src/ and shared/ is distributed under the
+Mozilla Public License 2.0. See LICENSE.
+
+Fork: https://github.com/geleto/mediabunny/tree/casai

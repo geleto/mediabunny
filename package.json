@@ -1,8 +1,8 @@
 {
-  "name": "mediabunny",
+  "name": "mediabunny-casai",
   "author": "Vanilagy",
   "version": "1.66.8",
-  "description": "Pure TypeScript media toolkit for reading, writing, and converting media files, directly in the browser.",
+  "description": "Casai’s fork of Mediabunny for streaming browser recordings, audio timing and recording integrity.",
   "type": "module",
   "workspaces": [
     ".",
@@ -29,7 +29,10 @@
     "README.md",
     "package.json",
     "LICENSE",
+    "NOTICE",
     "dist",
+    "!dist/**/*.tsbuildinfo",
+    "shared",
     "src"
   ],
   "browser": {
@@ -42,6 +45,7 @@
   ],
   "scripts": {
     "build": "./scripts/build.sh",
+    "build:core": "tsc -b src --force && npm run fix-build-import-paths && npm run pre-test",
     "watch": "tsx scripts/bundle.ts --watch",
     "lint": "eslint .",
     "test": "npm run pre-test && npx vitest --run",
@@ -66,12 +70,12 @@
   "license": "MPL-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Vanilagy/mediabunny.git"
+    "url": "git+https://github.com/geleto/mediabunny.git"
   },
   "bugs": {
-    "url": "https://github.com/Vanilagy/mediabunny/issues"
+    "url": "https://github.com/geleto/mediabunny"
   },
-  "homepage": "https://mediabunny.dev/",
+  "homepage": "https://github.com/geleto/mediabunny#readme",
   "funding": {
     "type": "individual",
     "url": "https://github.com/sponsors/Vanilagy"

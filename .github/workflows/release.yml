@@ -10,6 +10,8 @@ permissions:
 
 jobs:
   release:
+    # The upstream job publishes every extension under its upstream name.
+    if: github.repository == 'Vanilagy/mediabunny'
     name: Release
     runs-on: ubuntu-latest
     permissions: write-all
